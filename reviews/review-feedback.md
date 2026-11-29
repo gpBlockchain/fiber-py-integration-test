@@ -51,3 +51,5 @@
 - model: unavailable | cases: V091MIX-01 | feedback: 查询v2的channel 是存在的，然后生成epoch，把v2强制shutdown的channel 在链上结算，剩下一个channel 可以正常发交易
 - model: unavailable | cases: V091MIX-01 | feedback: current 节点要能结算之前0.10.1在链上的tlc
 - model: unavailable | cases: V091MIX-01 | feedback: 确认按收款方路径修正：旧版 C 强关含 100 CKB 持单的通道并确认后保持离线，由新版 A 凭原像领取；本金返还不算通过。调试入口不参与常规收集，归档前备份按次隔离。
+- model: unavailable | cases: PR1711-01～07 | feedback: 最主要是要测试CURRENT_DEV
+- model: unavailable | cases: PR1711-06 | feedback: 那调整test_old_directory_never_broadcasts_revoked_commitment 用例

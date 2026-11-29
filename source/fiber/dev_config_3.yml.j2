@@ -146,6 +146,9 @@ rpc:
     - pubsub
     - dev
     - watchtower
+{% if fiber_enable_admin_rpc | default(false) %}
+    - admin
+{% endif %}
 {% if cch is defined %}
 cch:
   ignore_startup_failure: true

@@ -104,6 +104,19 @@ def assert_upstream_payment(
     return rows, payment
 
 
+def consistent_backup(peer):
+    """通过 backup RPC 取得这一次的一致快照，不使用上一次留下的备份。"""
+    backups = Path(peer.tmp_path) / "fiber/backups"
+    before = set(backups.glob("*/db"))
+    peer.get_client().call("backup", [])
+    created = set(backups.glob("*/db")) - before
+    assert len(created) == 1, created
+    checkpoint = created.pop().parent
+    assert (checkpoint / "sk").is_file() and (checkpoint / "key").is_file(), checkpoint
+    assert (checkpoint / "db/CURRENT").is_file(), checkpoint
+    return checkpoint
+
+
 class FiberExitedBeforeRpc(RuntimeError):
     """进程先于 RPC 就绪退出；与端口超时、启动命令错误分开。"""
 

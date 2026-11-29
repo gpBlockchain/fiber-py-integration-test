@@ -329,12 +329,20 @@ class FiberTest(CkbTest):
         return fiber
 
     def restore_fiber_from_backup(
-        self, fiber, backup_path, key_backup_dir, timeout=120
+        self,
+        fiber,
+        backup_path,
+        key_backup_dir,
+        timeout=120,
+        *,
+        preserve_stopped_dir=None,
     ):
-        """停机保留现有密钥，用节点 CLI 恢复备份并重新启动。"""
+        """停机保留密钥，用 CLI 恢复；需要切回最新账本时保留停机原目录。"""
         key_backup_dir = Path(key_backup_dir)
         key_backup_dir.mkdir(parents=True)
         fiber.stop()
+        if preserve_stopped_dir is not None:
+            shutil.copytree(fiber.tmp_path, preserve_stopped_dir)
         for key in ("fiber/sk", "ckb/key"):
             shutil.move(
                 Path(fiber.tmp_path) / key,
