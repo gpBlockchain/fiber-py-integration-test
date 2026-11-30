@@ -174,9 +174,7 @@ class TestFullHashDerivedAssets(ContractUpgradeSupport):
     # TEST-EVIDENCE-BEGIN: H32V2-09
     # Evidence | partial | V1/CKB and the adjacent V1/xUDT extension both settle two committed TLCs on
     # the derived cell and now also assert the remaining-TLC ORDER (SPEC-06) instead of only a sorted
-    # comparison. Legacy two-claim derivation is not repeated here — it is exercised by H32V2-23
-    # (Legacy, two TLCs, claim before and after the in-place code upgrade). The asset matrix here is CKB
-    # and xUDT (the project's UDT asset).
+    # comparison. This covers CKB and xUDT on the deployed contract, not a Legacy contract upgrade.
     # TEST-EVIDENCE-END: H32V2-09
     def test_ckb_two_claims_preserve_v1_and_balances(self):
         # CKB 场景：承诺 cell 与派生 cell 的资产都是 capacity。

@@ -1,29 +1,7 @@
-"""H32V2-11: 已撤销承诺的撤销证据在升级后的合约下被链上惩罚。
+"""H32V2-11：在已部署的 commitment-lock 上验证节点对已撤销承诺的处理。
 
-承诺版本来自开通时的 P2P 特性宣告（``negotiated_commitment_contract_version``），
-而不是链上部署的合约。当前 head 节点要求新通道双方宣告 ``ONCHAIN_FULL_PAYMENT_HASH``，
-所以 Legacy 必须由两个 PR base 节点先开通，再把惩罚方的旧库迁移到 head 节点；
-head 节点之间新开通的通道则协商为 V1。安装 ``OLD_CONTRACT`` 只制造真实的升级窗口，
-绝不选择布局。本文件按评审行 H32V2-11 要求的
-两个方向拆成两个类：
-
-1. ``TestFullHashRevokedLegacyByOldPeer`` —— 旧节点发送旧证据，新节点执行惩罚。
-   - 共享 ``fiber1``/``fiber2`` 先运行固定的 ``FiberConfigPath.V091_DEV``
-     （PR base 9a561b3），开通 57 字节 Legacy 通道并完成付款；随后只把惩罚方
-     ``fiber1`` 的旧库迁移到 head 二进制，原通道身份保持不变。
-   - 升级窗口：显式安装 ``OLD_CONTRACT`` 并断言 OLD 字节，开 Legacy 通道、完成一次
-     付款（旧状态被 RAA 撤销），再把同一 Type ID 原地
-     升级回 ``NEW_CONTRACT``，合约升级期间节点 PID/启动时间不变。
-   - 惩罚方升级后，在旧对端上做 store 回滚 + 强关；head 节点的内置 watchtower
-     用升级后的代码惩罚 57 字节
-     Legacy 承诺。
-
-2. ``TestFullHashRevokedV1`` —— 新节点发送 V1 旧证据，新节点执行惩罚。
-   - 两端都是默认 head，通道协商为 V1：被撤销承诺 lock args 是 58 字节且最后一字节
-     feature = ``0x01``。
-   - 全程不安装 ``OLD_CONTRACT``（V1 从不在旧代码下执行）：开通前确保 live 代码 cell 是
-     ``NEW_CONTRACT``，惩罚结束后再断言仍是 NEW 且两个节点都没重启。
-   - 回滚 ``self.fiber2`` 的 store 并强关，由 ``self.fiber1`` 的 watchtower 惩罚。
+保留两种原有的节点配置：旧节点先开 Legacy 通道、监控方再升级至 CURRENT_DEV；
+以及双方 CURRENT_DEV 新开通道。旧库迁移场景沿用已有跳过标记。
 
 共同前提：
 - 承诺版本只由开通时的 P2P 特性宣告决定，与链上部署哪份合约无关。
@@ -70,7 +48,6 @@ from test_cases.fiber.devnet.migration._helpers import start_with_confirm
 from test_cases.fiber.devnet.compatibility.contract_upgrade_support import (
     CKB,
     NEW_CONTRACT,
-    OLD_CONTRACT,
     ROOT,
     FullHashChannelSupport,
 )
@@ -489,9 +466,7 @@ class TestFullHashRevokedLegacyByOldPeer(
     # Evidence | covered | 两个旧节点（V091_DEV，9a561b3）开通 57 字节 Legacy 通道；
     # 付款撤销旧状态后，只把惩罚方旧库迁移到 head，保持原 channel_id/outpoint。
     # 版本来自开通时 P2P 特性宣告，不是链上合约。
-    # 显式安装 OLD_CONTRACT 制造真实升级窗口，付款撤销旧状态后把同一 Type ID 原地升级到
-    # NEW_CONTRACT（合约升级期间 PID/启动时间不变），再回滚旧对端 store 并强关。旧对端广播
-    # 的正是付款 RAA 已撤销的那格承诺；head 的 watchtower 用升级后的代码惩罚：retribution
+    # 原有节点迁移流程保留；全程使用已部署的 commitment-lock。链上结果核对：retribution
     # 只消费该承诺 outpoint（恰好 1 个 input 指向它且是首个 input），重建 RAA 时记录的撤销
     # 输出（惩罚方 shutdown script 所有，capacity/type 与被撤销承诺 output[0] 一致），被撤销
     # cell 变 dead，cell deps 指向升级后的合约代码，witness 是 121 字节撤销形状
@@ -508,10 +483,8 @@ class TestFullHashRevokedLegacyByOldPeer(
     # TEST-EVIDENCE-END: H32V2-11
     @pytest.mark.skip(reason="暂缓旧库升级：活动 Legacy 通道的监控节点待适配")
     def test_legacy_revoked_commitment_is_punished_by_head_watchtower(self):
-        # --- 1. 显式安装 PR base 合约；快照的初始字节不作为本用例前提 ---
-        assert OLD_CONTRACT.read_bytes() != NEW_CONTRACT.read_bytes()
-        self.upgrade_contract(OLD_CONTRACT)
-        self._assert_contract_bytes(OLD_CONTRACT)
+        # --- 1. 确认快照已部署当前合约 ---
+        self._assert_contract_bytes(NEW_CONTRACT)
 
         # --- 2. 两个旧节点开 Legacy（57 字节）通道，避免 head 拒绝新建 Legacy ---
         self.select_peers(self.fiber1, self.fiber2, "legacy")
@@ -523,8 +496,7 @@ class TestFullHashRevokedLegacyByOldPeer(
         # --- 3. 付款撤销 victim 的前一格承诺 ---
         one_state_ago, payment_hash = self._revoke_previous_commitment(victim, punisher)
 
-        # --- 4. 同一 Type ID 原地升级到 head 合约；合约升级期间进程不重启 ---
-        self.upgrade_contract(NEW_CONTRACT)
+        # --- 4. 确认链上合约未变，两端节点未重启 ---
         self._assert_contract_bytes(NEW_CONTRACT)
         self.assert_nodes_running()
 
@@ -597,7 +569,7 @@ class TestFullHashRevokedV1(RevokedCommitmentSupportMixin, FullHashChannelSuppor
         ):
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", port))
-        # 本类只用 head 节点（框架默认 CURRENT_DEV）；不启动旧对端，也不装 OLD_CONTRACT。
+        # 两端均使用框架默认的 CURRENT_DEV。
         super().setup_class()
         cls.ckb = cls.node.getClient()
 
@@ -609,7 +581,7 @@ class TestFullHashRevokedV1(RevokedCommitmentSupportMixin, FullHashChannelSuppor
     # TEST-EVIDENCE-BEGIN: H32V2-11
     # Evidence | covered | 两个 head 节点（CURRENT_DEV）开通 V1 通道：双方都宣告
     # ONCHAIN_FULL_PAYMENT_HASH，被撤销承诺 lock args 为 58 字节且最后一字节 feature = 0x01。
-    # 全程不安装 OLD_CONTRACT：开通前确保 live 代码 cell 是 NEW_CONTRACT，惩罚结束后再断言
+    # 开通前核对 live 代码 cell 是 NEW_CONTRACT，结束后再断言
     # 仍是 NEW_CONTRACT 且两个节点没有重启，因此 V1 只在新合约下执行。付款撤销旧状态后回滚
     # self.fiber2 的 store 并强关，self.fiber1 的 watchtower 惩罚：断言集合与 Legacy 方向一致
     # （只消费被撤销 outpoint、重建惩罚方所有的撤销输出、容量/type 与被撤销 output[0] 一致、
@@ -631,11 +603,6 @@ class TestFullHashRevokedV1(RevokedCommitmentSupportMixin, FullHashChannelSuppor
     # TEST-EVIDENCE-END: H32V2-11
     def test_v1_revoked_commitment_is_punished_by_head_watchtower(self):
         # --- 1. V1 只在 head 合约下执行：开通前确保 live 代码 cell 是 NEW_CONTRACT ---
-        if (
-            self.contract_code_cell()["output_data"]
-            != "0x" + NEW_CONTRACT.read_bytes().hex()
-        ):
-            self.upgrade_contract(NEW_CONTRACT)
         self._assert_contract_bytes(NEW_CONTRACT)
 
         # --- 2. 两个 head 节点协商出 V1（58 字节 + feature 0x01）通道 ---

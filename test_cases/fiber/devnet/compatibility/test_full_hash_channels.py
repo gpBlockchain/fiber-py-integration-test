@@ -1,8 +1,6 @@
-"""H32: current/old nodes, ordinary/external funding and real settlement.
+"""在已部署的 commitment-lock 上验证 CURRENT_DEV 的通道开通与链上结算。
 
-New nodes use the framework default `FiberConfigPath.CURRENT_DEV`，无需额外指定版本；
-旧节点用例固定用 `FiberConfigPath.V091_DEV`。Shared nodes are never restarted by upgrade
-cases. Each subtest owns a fresh channel.
+v0.9.1 节点用于新旧节点互联和 Legacy 布局对照；每个子场景使用独立通道。
 """
 
 import hashlib
@@ -18,7 +16,6 @@ from framework.config import (
     DEFAULT_MIN_DEPOSIT_CKB,
     DEFAULT_MIN_LEDGER_DEPOSIT_CKB,
 )
-from framework.helper.udt_contract import issue_udt_tx
 from framework.test_fiber import FiberConfigPath
 from framework.util import ckb_hash
 from framework.helper.settlement_witness import (
@@ -32,8 +29,6 @@ from framework.onchain_tlc_query import onchain_tlc_query_enabled
 from test_cases.fiber.devnet.compatibility.contract_upgrade_support import (
     CKB,
     ROOT,
-    NEW_CONTRACT,
-    OLD_CONTRACT,
     ContractUpgradeSupport,
 )
 
@@ -216,26 +211,6 @@ class TestFullHashChannels(ContractUpgradeSupport):
             "hash_type": "type",
             "args": self.udtContract.get_owner_arg_by_lock_arg(owner),
         }
-
-    def fund_old1_udt(self):
-        """Give the old-old Legacy pair xUDT of the existing owner type."""
-        owner = self.new1.get_account()["lock_arg"]
-        old_lock = self.old1.get_account()["lock_arg"]
-        if self.udtContract.balance(self.ckb, owner, old_lock) >= 10**12:
-            return
-        tx_hash = issue_udt_tx(
-            self.udtContract,
-            self.node.rpcUrl,
-            self.new1.account_private,
-            self.old1.account_private,
-            10**12,
-        )
-        self.Miner.miner_until_tx_committed(self.node, tx_hash)
-        for _ in range(60):
-            if self.udtContract.balance(self.ckb, owner, old_lock) >= 10**12:
-                return
-            time.sleep(1)
-        self.fail(f"old1 xUDT issuance not indexed after confirmation: {tx_hash}")
 
     def token_balances(self):
         # owner arg 定位代币；query arg 是谁的锁当前持有它。
@@ -922,55 +897,30 @@ class TestFullHashChannels(ContractUpgradeSupport):
 
     # TEST-MAP: H32V2-21
     # TEST-EVIDENCE-BEGIN: H32V2-21
-    # Evidence | partial | Real in-place OLD->NEW upgrade, then the supported matrix (old-old Legacy
-    # plus new-new V1) x normal/external funding, all force-closed and settled by the new bytes;
-    # no-TLC only in that matrix. A separate method now covers the committed-TLC branch (one held TLC
-    # settled by the upgraded code for both V1 and Legacy) and another covers the xUDT committed-TLC
-    # branch; still missing: the expiry-refund path.
+    # Evidence | partial | CURRENT_DEV 双端普通和外部出资的空通道在已部署合约上强关并结算；不重放合约升级。
     # TEST-EVIDENCE-END: H32V2-21
-    def test_upgrade_then_open_each_node_pair(self):
-        self.upgrade_contract(OLD_CONTRACT)
-        code_tx = self.upgrade_contract(NEW_CONTRACT)
-        for sender, receiver, version in (
-            (self.old1, self.old2, "legacy"),
-            (self.new1, self.new2, "v1"),
-        ):
-            for external in (False, True):
-                with self.subTest(
-                    sender=sender.rpc_port,
-                    receiver=receiver.rpc_port,
-                    external=external,
-                ):
-                    self.select_peers(sender, receiver, version)
-                    self.open_ready(external)
-                    commitment = self.force_close(receiver)
-                    self.assert_settled(commitment, code_tx)
+    def test_force_close_empty_current_channel(self):
+        code_tx = self.current_contract_code_tx()
+        self.select_peers(self.new1, self.new2, "v1")
+        for external in (False, True):
+            with self.subTest(external=external):
+                self.open_ready(external)
+                commitment = self.force_close(self.fiber2)
+                self.assert_settled(commitment, code_tx)
 
-    # TEST-MAP: H32V2-21
     # TEST-MAP: H32V2-19
-    # TEST-EVIDENCE-BEGIN: H32V2-21
-    # Evidence | partial | After a real OLD->NEW type-id upgrade, a channel with one committed TLC is
-    # force-closed and settled by the new code for both V1 (new-new) and Legacy (old-old) peers, with the
-    # code-dep outpoint, 58/97 vs 57/85 layout, payout and Success/preimage asserted. Not covered here: the
-    # expiry-refund branch (the refund path is exercised by H32V2-10/25); the xUDT committed-TLC branch is
-    # covered by test_upgrade_then_settle_committed_xudt_tlc_with_new_code. This method also proves the
-    # reserve and witness-width parts of H32V2-19: the short-lock CKB versioned reserve (100/99 CKB on both
-    # ends right after ordinary funding) and the committed settlement witness width on the chain
-    # (90 + 97*1 + 99 = 286 for V1, 90 + 85*1 + 99 = 274 for Legacy, V1 exactly 12 bytes wider). The
-    # H32V2-19 fee-boundary and xUDT-width parts stay in
-    # test_cases/fiber/devnet/compatibility/test_full_hash_layout_fee.py.
-    # TEST-EVIDENCE-END: H32V2-21
-    def test_upgrade_then_settle_committed_tlc_with_new_code(self):
-        self.upgrade_contract(OLD_CONTRACT)
-        code_tx = self.upgrade_contract(NEW_CONTRACT)
+    # TEST-EVIDENCE-BEGIN: H32V2-19
+    # Evidence | partial | 同一合约下比较 CURRENT_DEV 与 v0.9.1 两组节点的 CKB 预留、单笔 TLC 结算和 witness 宽度。
+    # TEST-EVIDENCE-END: H32V2-19
+    def test_ckb_reserve_and_tlc_witness_by_version(self):
+        code_tx = self.current_contract_code_tx()
         widths = {}
         for sender, receiver, version in (
             (self.new1, self.new2, "v1"),
             (self.old1, self.old2, "legacy"),
         ):
             with self.subTest(version=version):
-                # 每个组合独立开通；含一笔已承诺未完成 TLC，确保结算真的走新版 commitment-lock 的
-                # TLC 分支（升级矩阵中的无 TLC 组合只覆盖余额分支）。
+                # 两种节点使用同一份已部署合约，比较一笔已承诺 TLC 的预留和结算 witness。
                 self.select_peers(sender, receiver, version)
                 self.open_ready()
                 # H32V2-19：普通开通（短锁 CKB）后，链上 funding 容量减去两端可结算余额，必须
@@ -1027,7 +977,7 @@ class TestFullHashChannels(ContractUpgradeSupport):
             {"channel_id": self.channel_id, "force": False, "fee_rate": hex(1000)}
         )
         tx = self.wait_for_spend(self.funding_tx)
-        # Cooperative close spends FundingLock, not the upgraded CommitmentLock.
+        # Cooperative close spends FundingLock, not CommitmentLock.
         assert all(
             o["lock"]["code_hash"] != COMMIT_LOCK_CODE_HASH for o in tx["outputs"]
         )
@@ -1061,88 +1011,37 @@ class TestFullHashChannels(ContractUpgradeSupport):
 
     # TEST-MAP: H32V2-27
     # TEST-EVIDENCE-BEGIN: H32V2-27
-    # Evidence | partial | CKB only in this method; the xUDT cooperative-close matrix is covered by
-    # test_cooperative_close_xudt_old_and_new_channels_after_upgrade. Cooperative close spends FundingLock
-    # and never consumes commitment-lock, so the negotiated 57/58 layout cannot be observed through this
-    # path and is not asserted here; the layout is asserted by force-close in H32V2-21/22/23/26. This row
-    # stays an adjacent regression and is not commitment-lock execution evidence.
+    # Evidence | partial | 两端 CURRENT_DEV 分别发起合作关闭，核对 CKB 归属和实际链费。合作关闭不执行 commitment-lock。
     # TEST-EVIDENCE-END: H32V2-27
-    def test_cooperative_close_old_and_new_channels_after_upgrade(self):
-        for closer_index in (0, 1):
-            self.upgrade_contract(OLD_CONTRACT)
-            self.select_peers(self.old1, self.old2, "legacy")
-            self.open_ready()
-            self.upgrade_contract(NEW_CONTRACT)
-            self.send_payment(self.fiber1, self.fiber2, CKB)
-            self.cooperative_close_and_check_balances(self.fibers[closer_index])
-            for sender, receiver, version in (
-                (self.old1, self.old2, "legacy"),
-                (self.new1, self.new2, "v1"),
-            ):
-                with self.subTest(version=version, closer=closer_index):
-                    self.select_peers(sender, receiver, version)
-                    self.open_ready()
-                    self.send_payment(self.fiber1, self.fiber2, CKB)
-                    self.cooperative_close_and_check_balances(self.fibers[closer_index])
+    def test_current_channel_cooperative_close_ckb_balances(self):
+        self.select_peers(self.new1, self.new2, "v1")
+        for closer in self.fibers:
+            with self.subTest(closer=closer.rpc_port):
+                self.open_ready()
+                self.send_payment(self.fiber1, self.fiber2, CKB)
+                self.cooperative_close_and_check_balances(closer)
 
     # TEST-MAP: H32V2-21
     # TEST-EVIDENCE-BEGIN: H32V2-21
-    # Evidence | partial | xUDT: after a real in-place OLD->NEW type-id upgrade, an xUDT channel with one
-    # committed TLC is force-closed and settled by the new code, once for V1 (new-new) and once for Legacy
-    # (old-old). Asserts the 58/0x01 vs 57 commitment layout, the 97 vs 85 per-TLC witness entry, the
-    # upgraded commitment-lock code dep plus the xUDT code dep, the xUDT amount delta/recipient net payout
-    # and Success with the matching preimage. Not covered: the expiry-refund branch, external funding and the
-    # post-upgrade V1 control (H32V2-22) and xUDT fee accounting (xUDT transfers carry no fee here).
+    # Evidence | partial | 两端 CURRENT_DEV 在已部署的合约上强关并结算已承诺的 xUDT TLC；核对代码依赖与到账。
     # TEST-EVIDENCE-END: H32V2-21
-    def test_upgrade_then_settle_committed_xudt_tlc_with_new_code(self):
-        self.upgrade_contract(OLD_CONTRACT)
-        code_tx = self.upgrade_contract(NEW_CONTRACT)
+    def test_current_channel_settles_committed_xudt_tlc(self):
+        code_tx = self.current_contract_code_tx()
+        self.select_peers(self.new1, self.new2, "v1")
         udt = self.udt_script()
-        self.fund_old1_udt()
-        for sender, receiver, version in (
-            (self.new1, self.new2, "v1"),
-            (self.old1, self.old2, "legacy"),
-        ):
-            with self.subTest(version=version):
-                # 新旧节点之间不再新建 Legacy：给 old1 发放同一 xUDT，
-                # 旧旧开 Legacy、新新开 V1，覆盖两种承诺布局。
-                self.select_peers(sender, receiver, version)
-                self.open_ready_udt(udt)
-                payment_hash, preimage = self.hold_one_payment(amount=100, udt=udt)
-                self.settle_held_channel(
-                    code_tx, payment_hash, preimage, amount=100, udt=udt
-                )
+        self.open_ready_udt(udt)
+        payment_hash, preimage = self.hold_one_payment(amount=100, udt=udt)
+        self.settle_held_channel(code_tx, payment_hash, preimage, amount=100, udt=udt)
 
     # TEST-MAP: H32V2-27
     # TEST-EVIDENCE-BEGIN: H32V2-27
-    # Evidence | partial | xUDT: after the same OLD->NEW in-place upgrade, a pre-upgrade old-old Legacy xUDT channel
-    # and post-upgrade old-old Legacy/new-new V1 xUDT channels are paid and cooperatively closed by each side. Asserts
-    # the cooperative tx spends FundingLock (no commitment-lock output), funding capacity minus the real CKB
-    # fee returns to the wallets, and the xUDT delta equals the recorded local balances (the shutdown fee is
-    # deducted from CKB capacity, not from UDT units). Not covered: the negotiated 57/58 layout (this path
-    # never consumes commitment-lock) and xUDT fee accounting.
+    # Evidence | partial | 两端 CURRENT_DEV 分别发起合作关闭，核对 xUDT 全额归属，链费只从 CKB 扣。
     # TEST-EVIDENCE-END: H32V2-27
-    def test_cooperative_close_xudt_old_and_new_channels_after_upgrade(self):
+    def test_current_channel_cooperative_close_xudt_balances(self):
+        self.select_peers(self.new1, self.new2, "v1")
         udt = self.udt_script()
-        self.fund_old1_udt()
-        for closer_index in (0, 1):
-            self.upgrade_contract(OLD_CONTRACT)
-            # 升级前由两个旧节点预建 Legacy xUDT 通道。
-            self.select_peers(self.old1, self.old2, "legacy")
-            self.open_ready_udt(udt)
-            self.upgrade_contract(NEW_CONTRACT)
-            self.send_payment(self.fiber1, self.fiber2, 100, udt=udt)
-            self.cooperative_close_and_check_balances(
-                self.fibers[closer_index], udt=udt
-            )
-            for sender, receiver, version in (
-                (self.old1, self.old2, "legacy"),
-                (self.new1, self.new2, "v1"),
-            ):
-                with self.subTest(version=version, closer=closer_index):
-                    self.select_peers(sender, receiver, version)
-                    self.open_ready_udt(udt)
-                    self.send_payment(self.fiber1, self.fiber2, 100, udt=udt)
-                    self.cooperative_close_and_check_balances(
-                        self.fibers[closer_index], udt=udt
-                    )
+        for closer in self.fibers:
+            with self.subTest(closer=closer.rpc_port):
+                self.open_ready_udt(udt)
+                self.send_payment(self.fiber1, self.fiber2, 100, udt=udt)
+                self.cooperative_close_and_check_balances(closer, udt=udt)

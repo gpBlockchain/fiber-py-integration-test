@@ -53,3 +53,4 @@
 - model: unavailable | cases: V091MIX-01 | feedback: 确认按收款方路径修正：旧版 C 强关含 100 CKB 持单的通道并确认后保持离线，由新版 A 凭原像领取；本金返还不算通过。调试入口不参与常规收集，归档前备份按次隔离。
 - model: unavailable | cases: PR1711-01～07 | feedback: 最主要是要测试CURRENT_DEV
 - model: unavailable | cases: PR1711-06 | feedback: 那调整test_old_directory_never_broadcasts_revoked_commitment 用例
+- model: unavailable | cases: H32V2-21 H32V2-22 H32V2-23 H32V2-26 H32V2-27 | feedback: 测试主要是测试CURRENT_DEV，不相关的用例可以删除了 合约目前已经升级完毕，之前测试合约升级的用例 可以删除了 最新合约是兼容v0.9.1 的，所以可以不考虑合约升级对0.9.1的影响，0.9.1 应该是能在最新合约上完美运行才对

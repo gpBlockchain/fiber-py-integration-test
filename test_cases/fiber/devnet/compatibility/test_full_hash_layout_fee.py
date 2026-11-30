@@ -1,7 +1,7 @@
 """H32V2-19 版本化容量/费用边界（CKB/xUDT）。
 
 本文件只保留 Python 集成测试能覆盖的场景：H32V2-19 的预留量（在
-`test_full_hash_channels.py::test_upgrade_then_settle_committed_tlc_with_new_code` 中断言）、
+`test_full_hash_channels.py::test_ckb_reserve_and_tlc_witness_by_version` 中断言）、
 承诺费率边界、CKB witness 宽度（同上前者）与 xUDT 布局/宽度/真实结算。
 
 合法布局（57/85 与 58/97）本身由 H32V2-01/02/06/21 覆盖，本文件不再放无映射的合法结算对照。
@@ -39,7 +39,7 @@ H32V2-19: versioned reserved capacity and commitment-fee boundaries (CKB) plus x
 合并说明：原 test_full_hash_capacity_fee.py 的 test_reserve_matches_version 与
 test_witness_width_is_versioned 已删除；H32V2-19 的短锁 CKB 版本化预留与 1 笔已承诺 TLC 的
 CKB witness 宽度改由
-test_full_hash_channels.py::test_upgrade_then_settle_committed_tlc_with_new_code 证明。
+test_full_hash_channels.py::test_ckb_reserve_and_tlc_witness_by_version 证明。
 本文件保留费用边界（test_commitment_fee_boundary_is_version_aware）与 xUDT 布局/结算
 （test_xudt_witness_width_and_settlement_are_versioned）。
 
@@ -542,7 +542,7 @@ class TestFullHashLayoutFee(FullHashChannelSupport):
     # Evidence | partial | 只在 CKB/短锁/普通开通下探测费率边界：50_000_000 与 50_000_001 都被真实
     # 提交，u64::MAX 费率触发真实拒绝并从错误文本解析 reserved fee；H32V2-19 的短锁 CKB 版本化预留
     # 与 1 笔已承诺 TLC 的 CKB witness 宽度改由
-    # test_full_hash_channels.py::test_upgrade_then_settle_committed_tlc_with_new_code 证明（本文件
+    # test_full_hash_channels.py::test_ckb_reserve_and_tlc_witness_by_version 证明（本文件
     # 不再重复该场景）。UDT 承诺费不按 CKB reserved_fee 口径断言（其资产结算见
     # test_xudt_witness_width_and_settlement_are_versioned）；外部注资与接收
     # 开通路径、长 shutdown lock 未覆盖。
@@ -586,7 +586,7 @@ class TestFullHashLayoutFee(FullHashChannelSupport):
     # 宽度 90 + (97|85) * 1 + 99、V1 比 Legacy 宽 12 字节，以及 xUDT 资产减量与收款净增量、付款 Success
     # 与正确原像。评审行的短锁 CKB 自动预留 99/100 CKB 是 CKB 专属，不为 UDT 编造等价数值，本方法
     # 不断言；该 CKB 预留与 CKB witness 宽度由
-    # test_full_hash_channels.py::test_upgrade_then_settle_committed_tlc_with_new_code 证明；
+    # test_full_hash_channels.py::test_ckb_reserve_and_tlc_witness_by_version 证明；
     # 0 笔/多笔、外部注资/接收开通、长 shutdown lock、xUDT 费用记账仍未覆盖。
     # TEST-EVIDENCE-END: H32V2-19
     def test_xudt_witness_width_and_settlement_are_versioned(self):
