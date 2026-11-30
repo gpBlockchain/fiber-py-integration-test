@@ -30,7 +30,6 @@ from framework.util import ckb_hash, get_project_root
 
 CKB = 100000000
 ROOT = Path(get_project_root())
-OLD_CONTRACT = ROOT / "source/contract/fiber/fixtures/commitment-lock.9a561b3"
 NEW_CONTRACT = ROOT / "source/contract/fiber/commitment-lock"
 # PR base 构建：不宣告完整哈希特性，只有它能协商出 Legacy 承诺布局（57 字节 args / 85 字节 TLC）。
 LEGACY_FIBER_VERSION = "9a561b3"
@@ -203,32 +202,6 @@ class ContractUpgradeSupport(SharedFiberTest):
         """已部署代码 cell 的 tx hash，供结算交易的 code dep 断言使用。"""
         return self.contract_code_cell()["out_point"]["tx_hash"]
 
-    def upgrade_contract(self, path):
-        script = {
-            "code_hash": TYPE_CONTRACT_CODE_HASH,
-            "hash_type": "type",
-            "args": COMMIT_LOCK_ARGS,
-        }
-        old = self.contract_code_cell()
-        tx_hash = self.Contract.upgrade_ckb_type_contract(
-            self.Config.MINER_PRIVATE_1,
-            str(path),
-            old["out_point"]["tx_hash"],
-            int(old["out_point"]["index"], 16),
-            fee=200000,
-            api_url=self.node.rpcUrl,
-        )
-        self.Miner.miner_until_tx_committed(self.node, tx_hash)
-        tx = self.ckb.get_transaction(tx_hash)["transaction"]
-        assert tx["outputs"][0]["type"] == script
-        assert tx["outputs"][0]["lock"] == old["output"]["lock"]
-        assert any(i["previous_output"] == old["out_point"] for i in tx["inputs"])
-        assert tx["outputs_data"][0] == "0x" + path.read_bytes().hex()
-        # assert tx["outputs_data"][0] != old["output_data"]
-        self.assert_nodes_running()
-        print("合约升级:", old["out_point"], "->", tx_hash)
-        return tx_hash
-
     def channel(self, fiber):
         channels = fiber.get_client().list_channels({"include_closed": True})[
             "channels"
@@ -236,12 +209,7 @@ class ContractUpgradeSupport(SharedFiberTest):
         return next(c for c in channels if c["channel_id"] == self.channel_id)
 
     def assert_legacy_fiber_version(self):
-        """通道两端必须是固定旧版本，否则无法协商出 Legacy 承诺。
-
-        与样例同为 PR base 的旧库由 `OLD_CONTRACT` 的 `9a561b3` 产生；若不显式固定，
-        类属性 `fiber_version` 一旦被换成支持完整哈希的构建，`open_legacy_channel` 会静默
-        开出一条 V1 通道，H32V2-23/22/26 的“旧版本承诺语义”就不再成立。
-        """
+        """确认两端用 v0.9.1 创建旧通道数据，而不是由当前节点新开通道。"""
         for fiber in (self.fiber1, self.fiber2):
             path = ROOT / fiber.fiber_config_enum.fiber_bin_path
             version = subprocess.check_output([path, "--version"], text=True)
