@@ -208,7 +208,10 @@ class FiberTest(CkbTest):
             return
         super().teardown_method(method)
         for fiber in self.fibers:
-            fiber.force_stop()
+            if os.environ.get("FIBER_COVERAGE_RUN") and isinstance(fiber, Fiber):
+                fiber.stop_after_test()
+            else:
+                fiber.force_stop()
             fiber.clean()
 
     @classmethod

@@ -149,15 +149,12 @@ def start_with_confirm(
         fiber.tmp_path,
     ]
 
-    log_file = open(log_path, "ab")
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        env=env,
-    )
-    log_file.close()
+    with open(log_path, "ab") as log_file:
+        streams = dict(stdin=subprocess.PIPE, stdout=log_file, stderr=subprocess.STDOUT)
+        if os.environ.get("FIBER_COVERAGE_RUN"):
+            proc = fiber.spawn_fnn(cmd, env, **streams)
+        else:
+            proc = subprocess.Popen(cmd, env=env, **streams)
 
     if proc.stdin is not None:
         try:

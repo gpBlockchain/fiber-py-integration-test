@@ -19,6 +19,10 @@ on:
       GitBranch:
         description: 'fiber -git branch or tag'
         default: 'v0.11.0-rc1'
+      rocksdb_coverage:
+        description: Run the full native RocksDB regression and merge fnn coverage
+        type: boolean
+        default: true
   schedule:
     - cron: '0 0 */7 * *'
 
@@ -26,6 +30,7 @@ permissions:
   contents: read
 
 env:
+  FIBER_FULL_NATIVE_CI: ${{ inputs.rocksdb_coverage && '1' || '' }}
   # Only clock-enabled tests load this library into their devnet processes.
   FIBER_TEST_FAKETIME_LIB: ${{ github.workspace }}/download/libfaketime/libfaketime.so.1
 
@@ -44,6 +49,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Check the full native suite selection and profile merger
+        if: inputs.rocksdb_coverage
+        run: |
+          python -m pytest -q -o addopts= test_cases/framework/test_fnn_coverage.py
+          # The preparation also builds a debug CLI/node; keep its intermediates
+          # small enough to leave room for the measured release on hosted runners.
+          printf 'CARGO_INCREMENTAL=0\nCARGO_PROFILE_DEV_DEBUG=0\n' >> "$GITHUB_ENV"
 
       - name: Run make prepare
         run: make prepare
@@ -64,6 +77,26 @@ jobs:
           sed -i -E 's/dlsym\(RTLD_NEXT, "(__clock_gettime64|clock_gettime64)"\)/NULL/' "$src/src/libfaketime.c"
           make -C "$src/src" libfaketime.so.1
           install -Dm755 "$src/src/libfaketime.so.1" "$FIBER_TEST_FAKETIME_LIB"
+
+      - name: Build one RocksDB coverage executable for all workers
+        if: inputs.rocksdb_coverage
+        run: |
+          set -euo pipefail
+          (cd fiber && cargo clean && rustup component add llvm-tools-preview)
+          built="$RUNNER_TEMP/fnn-build"
+          python scripts/fiber_coverage.py build --source fiber --run "$built"
+          # A shallow, credential-free copy of the exact source for the final HTML.
+          git init -q "$built/fiber"
+          git -C "$built/fiber" fetch -q --depth=1 "$GITHUB_WORKSPACE/fiber" "$(git -C fiber rev-parse HEAD)"
+          git -C "$built/fiber" checkout -q --detach FETCH_HEAD
+          tar -czf "$RUNNER_TEMP/build.tgz" -C "$built" fnn build.json fiber
+      - if: inputs.rocksdb_coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnn-coverage-build
+          path: ${{ runner.temp }}/build.tgz
+          overwrite: true
+          retention-days: 7
 
       - name: Tar backup
         run: |
@@ -93,6 +126,13 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
+      - &enable_fnn_coverage
+        name: Enable native coverage
+        if: inputs.rocksdb_coverage && runner.os == 'Linux'
+        uses: ./.github/actions/fnn-coverage
+        with:
+          phase: enable
+
       - name: Download prepare backup
         uses: actions/download-artifact@v4
         with:
@@ -112,6 +152,12 @@ jobs:
         with:
           name: jfoa-open_channel-reports-${{ runner.os }}
           path: ./report
+      - &publish_fnn_coverage
+        name: Publish measured pytest batches
+        if: always() && inputs.rocksdb_coverage && runner.os == 'Linux'
+        uses: ./.github/actions/fnn-coverage
+        with:
+          phase: publish
 
   fiber_test_accept_channel_cancel_invoice_connect_peer_disconnect_peer_backup_settle_invoice:
     needs: prepare
@@ -128,6 +174,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -148,6 +196,7 @@ jobs:
         with:
           name: jfoa-accept_channel_to_disconnect_peer-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_get_invoice_graph_channels_graph_nodes_list_channels_new_invoice:
     needs: prepare
@@ -164,6 +213,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -184,6 +235,7 @@ jobs:
         with:
           name: jfoa-accept_channel_to_disconnect_peer-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_send_payment_module_offline:
     needs: prepare
@@ -200,6 +252,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -220,6 +274,7 @@ jobs:
         with:
           name: jfoa-send_payment-module-offline-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_send_payment_params_path:
     needs: prepare
@@ -236,6 +291,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -256,7 +313,7 @@ jobs:
         with:
           name: jfoa-send_payment-params-path-reports-${{ runner.os }}
           path: ./report
-
+      - *publish_fnn_coverage
 
   fiber_test_shutdown_channel_update_channel_issue:
     needs: prepare
@@ -273,6 +330,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -293,7 +352,7 @@ jobs:
         with:
           name: jfoa-send_payment-reports-${{ runner.os }}
           path: ./report
-
+      - *publish_fnn_coverage
 
   fiber_test_watch_tower:
     needs: prepare
@@ -310,6 +369,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -329,7 +390,7 @@ jobs:
         with:
           name: jfoa-watch_tower-reports-${{ runner.os }}
           path: ./report
-
+      - *publish_fnn_coverage
 
   fiber_test_watch_tower_tlc:
     needs: prepare
@@ -346,6 +407,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -366,8 +429,7 @@ jobs:
         with:
           name: jfoa-watch_tower-reports-${{ runner.os }}
           path: ./report
-
-
+      - *publish_fnn_coverage
 
   fiber_test_send_payment_debug_mixed:
     needs: prepare
@@ -385,6 +447,8 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
+      - *enable_fnn_coverage
+
       - name: Download prepare backup
         uses: actions/download-artifact@v4
         with:
@@ -396,7 +460,11 @@ jobs:
           tar -xzf prepare-backup.tar.gz
 
       - name: Run fiber_test_demo
-        run: make fiber_test_demo FIBER_TEST_DEMO="test_cases/fiber/devnet/send_payment/debug test_cases/fiber/devnet/send_payment/mixed"
+        run: make fiber_test_demo FIBER_TEST_DEMO=test_cases/fiber/devnet/send_payment/mixed
+
+      - name: Run debug-only payments in the ordinary workflow
+        if: ${{ !inputs.rocksdb_coverage }}
+        run: make fiber_test_demo FIBER_TEST_DEMO=test_cases/fiber/devnet/send_payment/debug
 
       - name: Publish reports
         if: failure()
@@ -404,8 +472,10 @@ jobs:
         with:
           name: jfoa-fiber_test_send_payment_debug_mixed-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_wasm:
+    if: ${{ !inputs.rocksdb_coverage }}
     needs: prepare
     runs-on: ubuntu-22.04
 
@@ -470,6 +540,8 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
+      - *enable_fnn_coverage
+
       - name: Download prepare backup
         uses: actions/download-artifact@v4
         with:
@@ -489,6 +561,7 @@ jobs:
         with:
           name: jfoa-fiber_test_send_payment_debug_mixed-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_BiscuitAuth_config_tlc_timeout:
     needs: prepare
@@ -505,6 +578,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -525,6 +600,7 @@ jobs:
         with:
           name: jfoa-fiber_test_send_payment_debug_mixed-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_cch:
     needs: prepare
@@ -541,6 +617,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -563,6 +641,7 @@ jobs:
         with:
           name: jfoa-fiber_test_cch-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_trampoline_routing_one_way:
     needs: prepare
@@ -579,6 +658,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -599,6 +680,7 @@ jobs:
         with:
           name: fiber_test_trampoline_routing_one_way-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_compatibility:
     needs: prepare
@@ -627,6 +709,8 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
+      - *enable_fnn_coverage
+
       - name: Download prepare backup
         uses: actions/download-artifact@v4
         with:
@@ -646,6 +730,12 @@ jobs:
         with:
           name: compatibility-${{ matrix.shard }}-reports-${{ runner.os }}
           path: ./report
+      - name: Publish measured pytest batches
+        if: always() && inputs.rocksdb_coverage && runner.os == 'Linux'
+        uses: ./.github/actions/fnn-coverage
+        with:
+          phase: publish
+          suffix: -${{ matrix.shard }}
 
   fiber_test_open_channel_with_external_funding:
     needs: prepare
@@ -662,6 +752,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -682,6 +774,7 @@ jobs:
         with:
           name: jfoa-fiber_open_channel_with_external_funding_mixed-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_migration:
     needs: prepare
@@ -698,6 +791,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -718,6 +813,7 @@ jobs:
         with:
           name: jfoa-migration-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_fnn_cli:
     needs: prepare
@@ -734,6 +830,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
 
       - name: Download prepare backup
         uses: actions/download-artifact@v4
@@ -754,8 +852,10 @@ jobs:
         with:
           name: jfoa-fnn-cli-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
 
   fiber_test_security_list_payments:
+    if: ${{ !inputs.rocksdb_coverage }}
     needs: prepare
     runs-on: ubuntu-22.04
 
@@ -816,6 +916,8 @@ jobs:
           sudo systemctl stop tor || true
           sudo pkill -x tor || true
 
+      - *enable_fnn_coverage
+
       - name: Download prepare backup
         uses: actions/download-artifact@v4
         with:
@@ -835,7 +937,7 @@ jobs:
         with:
           name: jfoa-proxy-tor-reports-${{ runner.os }}
           path: ./report
-
+      - *publish_fnn_coverage
 
   fiber_test_fake_time:
     needs: prepare
@@ -873,6 +975,8 @@ jobs:
           test -f "$library"
           echo "FIBER_TEST_FAKETIME_LIB=$library" >> "$GITHUB_ENV"
 
+      - *enable_fnn_coverage
+
       - name: Download prepare backup
         if: runner.os == 'Linux'
         uses: actions/download-artifact@v4
@@ -901,3 +1005,64 @@ jobs:
         with:
           name: fake-time-reports-${{ runner.os }}
           path: ./report
+      - *publish_fnn_coverage
+
+  fiber_test_other_native:
+    if: inputs.rocksdb_coverage
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - *enable_fnn_coverage
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepare-backup-${{ runner.os }}
+      - run: tar -xzf prepare-backup.tar.gz
+      - name: Run the remaining native devnet suites
+        env:
+          FIBER_TEST_DEMO: >-
+            test_cases/fiber/devnet/abandon_channel
+            test_cases/fiber/devnet/build_router
+            test_cases/fiber/devnet/ckb
+            test_cases/fiber/devnet/fee_stats
+            test_cases/fiber/devnet/list_peers
+            test_cases/fiber/devnet/node_info
+            test_cases/fiber/devnet/password
+            test_cases/fiber/devnet/send_payment/atomic_mpp
+            test_cases/fiber/devnet/send_payment/rebalancing
+            test_cases/fiber/devnet/send_payment/restart
+            test_cases/fiber/devnet/test_fiber_demo.py
+        run: make fiber_test_demo
+      - *publish_fnn_coverage
+
+  rocksdb_coverage_union:
+    if: always() && inputs.rocksdb_coverage && needs.prepare.result == 'success'
+    needs:
+      - prepare
+      - fiber_test_open_channel
+      - fiber_test_accept_channel_cancel_invoice_connect_peer_disconnect_peer_backup_settle_invoice
+      - fiber_test_get_invoice_graph_channels_graph_nodes_list_channels_new_invoice
+      - fiber_test_send_payment_module_offline
+      - fiber_test_send_payment_params_path
+      - fiber_test_shutdown_channel_update_channel_issue
+      - fiber_test_watch_tower
+      - fiber_test_watch_tower_tlc
+      - fiber_test_send_payment_debug_mixed
+      - fiber_test_send_payment_mpp
+      - fiber_test_BiscuitAuth_config_tlc_timeout
+      - fiber_test_cch
+      - fiber_test_trampoline_routing_one_way
+      - fiber_test_compatibility
+      - fiber_test_open_channel_with_external_funding
+      - fiber_test_migration
+      - fiber_test_fnn_cli
+      - fiber_test_proxy_tor
+      - fiber_test_fake_time
+      - fiber_test_other_native
+    uses: ./.github/workflows/fiber-coverage.yml
+    with:
+      measured_jobs: ${{ toJSON(needs) }}

@@ -1,0 +1,38 @@
+name: RocksDB fnn coverage artifacts
+description: Enable collection for existing pytest sessions, or publish their compact profiles
+inputs:
+  phase:
+    description: enable or publish
+    required: true
+  suffix:
+    description: Distinguish parallel shards of the same job
+    default: ''
+runs:
+  using: composite
+  steps:
+    - if: inputs.phase == 'enable'
+      uses: actions/download-artifact@v4
+      with:
+        name: fnn-coverage-build
+        path: ${{ runner.temp }}/fnn-build
+    - if: inputs.phase == 'enable'
+      shell: bash
+      run: |
+        set -euo pipefail
+        built="$RUNNER_TEMP/fnn-build"
+        tar -xzf "$built/build.tgz" -C "$built" fnn build.json
+        tc=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["toolchain"])' "$built/build.json")
+        rustup toolchain install "$tc" --profile minimal --component llvm-tools-preview
+        llvm="$(dirname "$(rustup run "$tc" rustc --print target-libdir)")/bin"
+        "$llvm/llvm-profdata" --version
+        mkdir -p "$RUNNER_TEMP/fnn-parts"
+        printf 'FIBER_COVERAGE_LLVM=%s\nFIBER_COVERAGE_BUILD=%s\nFIBER_COVERAGE_PARTS=%s\n' \
+          "$llvm" "$built" "$RUNNER_TEMP/fnn-parts" >> "$GITHUB_ENV"
+    - if: inputs.phase == 'publish'
+      uses: actions/upload-artifact@v4
+      with:
+        name: fnn-part-${{ github.job }}${{ inputs.suffix }}
+        path: ${{ runner.temp }}/fnn-parts/
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 7

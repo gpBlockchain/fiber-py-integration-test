@@ -1,7 +1,9 @@
 import fcntl
+from pathlib import Path
 import shutil
 import socket
 import subprocess
+import tempfile
 from enum import Enum
 import time
 import framework.helper.ckb_cli
@@ -160,6 +162,7 @@ class Fiber:
         # Extra environment variables for this node only (e.g. test-only
         # counterparty switches); applied by start().
         self.extra_env = {}
+        self._coverage_child = None
         self.tmp_path = f"{get_tmp_path()}/{tmp_path}"
         self.fiber_config_path = f"{self.tmp_path}/config.yml"
         self.client = FiberRPCClient(f"http://{config['rpc_listening_addr']}")
@@ -241,6 +244,36 @@ class Fiber:
             f"echo YES | RUST_LOG=info,fnn=debug {get_project_root()}/{self.fiber_config_enum.fiber_bin_path}-migrate -d {self.tmp_path}/fiber"
         )
 
+    def spawn_fnn(self, command, env, **streams):
+        """Start this node and track exactly this child when coverage is enabled."""
+        # Only the release fnn in local devnet/CCH is substituted. Historical, debug,
+        # mock and public-network binaries keep their original identities.
+        run = os.environ.get("FIBER_COVERAGE_RUN")
+        profile_dir = None
+        if run and self.fiber_config_enum in (
+            FiberConfigPath.CURRENT_DEV,
+            FiberConfigPath.CURRENT_CCH,
+        ):
+            root = Path(run).resolve(strict=True)
+            profile_dir = Path(tempfile.mkdtemp(prefix="fnn-", dir=root / "raw"))
+            (profile_dir / "started-by").write_text(
+                env.get("PYTEST_CURRENT_TEST", "manual") + "\n"
+            )
+            command[0] = str(root / "fnn")
+            env["LLVM_PROFILE_FILE"] = str(profile_dir / "fnn.pending")
+        elif run:
+            omitted = Path(run) / "excluded"
+            omitted.mkdir(exist_ok=True)
+            name = (
+                self.fiber_config_enum.name
+                if isinstance(self.fiber_config_enum, FiberConfigPath)
+                else "custom"
+            )
+            (omitted / name).touch()
+        process = subprocess.Popen(command, env=env, **streams)
+        self._coverage_child = (process, profile_dir) if profile_dir else None
+        return process
+
     def start(
         self,
         password="password0",
@@ -267,15 +300,47 @@ class Fiber:
         if rpc_biscuit_public_key is not None:
             command.extend(["--rpc-biscuit-public-key", rpc_biscuit_public_key])
         with open(f"{self.tmp_path}/node.log", "a") as log:
-            process = subprocess.Popen(
-                command, env=env, stdout=log, stderr=subprocess.STDOUT
-            )
+            process = self.spawn_fnn(command, env, stdout=log, stderr=subprocess.STDOUT)
         self.pid = process.pid
         # wait rpc port open (real monotonic timeout, not business time)
-        wait_for_port(self.rpc_port, timeout, open=True)
+        try:
+            wait_for_port(self.rpc_port, timeout, open=True)
+        except TimeoutError:
+            if self._coverage_child:
+                self.stop()
+            raise
         print("start fiber client ")
 
+    def _stop_coverage_child(self, *, force):
+        process, directory = self._coverage_child
+        if process.poll() is None:
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            code = process.wait(timeout=10)
+        # The handle remains usable after stop: a second teardown must not
+        # send a signal to a different process that has since reused the port.
+        pending = directory / "fnn.pending"
+        if code == 0 and pending.is_file() and pending.stat().st_size:
+            pending.rename(directory / "fnn.profraw")
+        (directory / "exit-code").write_text(f"{code}\n")
+
+    def stop_after_test(self):
+        """Routine teardown only. Explicit crash simulations still use force_stop."""
+        if self._coverage_child:
+            self.stop()
+        else:
+            self.force_stop()
+
     def stop(self):
+        if self._coverage_child:
+            self._stop_coverage_child(force=False)
+            return
         run_command(
             "kill $(lsof -i:" + self.rpc_port + " | grep LISTEN | awk '{print $2}')",
             False,
@@ -307,6 +372,9 @@ class Fiber:
         raise TimeoutError(f"RocksDB LOCK still held at {lock_path} after {timeout}s")
 
     def force_stop(self):
+        if self._coverage_child:
+            self._stop_coverage_child(force=True)
+            return
         # run_command(f"kill -9 $(lsof -t -i:{self.rpc_port} | head -1)", False)
         run_command(
             "kill -9 $(lsof -i:" + self.rpc_port + " | grep LISTEN | awk '{print $2}')",

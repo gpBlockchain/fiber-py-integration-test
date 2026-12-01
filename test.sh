@@ -9,6 +9,7 @@ error_cases=""
 run_test() {
     # Run pytest with verbose and no capture, stream output in real-time via tee
     python3 -u -m pytest -vv "$1" 2>&1 | tee pytest_output.txt
+    local pytest_rc=${PIPESTATUS[0]}
 
     # Check if pytest output contains "failed"
     if grep -q "FAILED test_cases" pytest_output.txt; then
@@ -22,6 +23,13 @@ run_test() {
         # Handle failed test case
         echo "Test case $1 error"
         error_cases+=$(grep "ERROR test_cases" pytest_output.txt)
+        return 1
+    fi
+
+    # An interrupted run / collection failure may not print FAILED or ERROR.
+    # A coverage job must not silently count a missing pytest invocation as green.
+    if [[ -n "${FIBER_COVERAGE_BUILD:-}" && "$pytest_rc" != 0 ]]; then
+        error_cases+=" $1 (pytest exit $pytest_rc)"
         return 1
     fi
 

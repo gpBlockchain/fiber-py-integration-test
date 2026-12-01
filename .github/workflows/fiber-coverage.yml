@@ -1,0 +1,67 @@
+name: Merge native RocksDB coverage
+
+on:
+  workflow_call:
+    inputs:
+      measured_jobs:
+        description: Results of the original regression jobs expected to publish profiles
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  union:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/fnn-coverage
+        with:
+          phase: enable
+      - name: Restore the measured product source at its build path
+        run: |
+          test ! -e fiber
+          tar -xzf "$RUNNER_TEMP/fnn-build/build.tgz" fiber
+          python -m pip install PyYAML==6.0.1
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fnn-part-*
+          path: ${{ runner.temp }}/coverage-inputs
+      - name: Merge once, including valid samples from failed jobs
+        env:
+          MEASURED_JOBS: ${{ inputs.measured_jobs }}
+        run: |
+          rc=0
+          python - <<'PY' || rc=$?
+          import json, os, subprocess, sys
+          from pathlib import Path
+          import yaml
+          root = Path(os.environ["RUNNER_TEMP"])
+          jobs = yaml.safe_load(Path(".github/workflows/fiber.yml").read_text())["jobs"]
+          args = [sys.executable, "scripts/fiber_coverage.py", "merge",
+                  "--build", os.environ["FIBER_COVERAGE_BUILD"], "--out", str(root / "union")]
+          for job, meta in json.loads(os.environ["MEASURED_JOBS"]).items():
+              if job == "prepare":
+                  continue
+              shards = jobs[job].get("strategy", {}).get("matrix", {}).get("shard", [])
+              for suffix in (["-" + str(s) for s in shards] or [""]):
+                  args += ["--input", str(root / "coverage-inputs" / ("fnn-part-" + job + suffix))]
+              if meta["result"] != "success":
+                  args += ["--missing", job + ": " + meta["result"] + " (selection may be incomplete)"]
+          sys.exit(subprocess.call(args))
+          PY
+          cat "$RUNNER_TEMP/union/product-coverage/rocksdb/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-coverage-rocksdb-union-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/union/product-coverage/
+          if-no-files-found: error
+          retention-days: 7
