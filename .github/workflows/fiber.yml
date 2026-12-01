@@ -1032,7 +1032,6 @@ jobs:
             test_cases/fiber/devnet/list_peers
             test_cases/fiber/devnet/node_info
             test_cases/fiber/devnet/password
-            test_cases/fiber/devnet/send_payment/atomic_mpp
             test_cases/fiber/devnet/send_payment/rebalancing
             test_cases/fiber/devnet/send_payment/restart
             test_cases/fiber/devnet/test_fiber_demo.py

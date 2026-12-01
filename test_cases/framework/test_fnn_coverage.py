@@ -302,6 +302,8 @@ def test_full_native_ci_assigns_each_devnet_module_once():
     assert all(path.exists() for path in scopes)
     devnet = root / "test_cases/fiber/devnet"
     excluded = {devnet / path for path in NATIVE_CI_EXCLUDES}
+    for scope in scopes:
+        assert not any(scope.is_relative_to(path) for path in excluded), scope
     for suite in (
         devnet,
         *(devnet.parent / s for s in ("BiscuitAuth", "config", "cch")),

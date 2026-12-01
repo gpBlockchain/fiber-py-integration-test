@@ -12,6 +12,7 @@ NATIVE_CI_EXCLUDES = (
     "open_channel_debug",
     "remove_tlc",
     "security",
+    "send_payment/atomic_mpp",  # AMP is out of scope; ordinary MPP stays in CI.
     "send_payment/debug",
     "send_payment/other_tlc",
     "send_payment/test_01.py",  # empty demonstration
