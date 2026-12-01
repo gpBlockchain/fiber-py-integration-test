@@ -10,6 +10,10 @@ import logging
 LOGGER = logging.getLogger(__name__)
 
 
+class FiberRPCTransportError(Exception):
+    """Fiber RPC did not receive a response because the transport failed."""
+
+
 class FiberRPCClient:
     def __init__(
         self,
@@ -301,6 +305,7 @@ class FiberRPCClient:
             )
         )
         last_retryable_error = None
+        last_connection_error = None
         for i in range(self.try_count):
             try:
                 response = requests.post(
@@ -326,14 +331,19 @@ class FiberRPCClient:
 
                 return response.get("result", None)
             except requests.exceptions.Timeout as e:
-                raise Exception(
+                raise FiberRPCTransportError(
                     f"RPC request timed out: method={method}, url={self.url}, timeout={self.timeout}s"
                 ) from e
             except requests.exceptions.ConnectionError as e:
+                last_connection_error = e
                 LOGGER.debug(e)
                 LOGGER.debug("request too quickly, wait 2s")
                 time.sleep(2)
                 continue
         if last_retryable_error is not None:
             raise Exception(f"Error: {last_retryable_error}")
+        if last_connection_error is not None:
+            raise FiberRPCTransportError(
+                f"RPC connection failed: method={method}, url={self.url}"
+            ) from last_connection_error
         raise Exception("request time out")

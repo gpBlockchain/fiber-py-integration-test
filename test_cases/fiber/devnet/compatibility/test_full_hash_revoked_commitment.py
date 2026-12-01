@@ -47,9 +47,14 @@ from framework.util import ckb_hasher
 from test_cases.fiber.devnet.migration._helpers import start_with_confirm
 from test_cases.fiber.devnet.compatibility.contract_upgrade_support import (
     CKB,
-    NEW_CONTRACT,
     ROOT,
     FullHashChannelSupport,
+)
+
+# 按 FiberTest 加载的 data.2026.0929.tar.gz 固定；独立从 CKB 快照导出的 live Type ID cell。
+# 不使用 source/contract/fiber/commitment-lock：它不是该快照的部署产物。
+SNAPSHOT_COMMITMENT_LOCK_SHA256 = (
+    "ebf8614c1c7970ba9566820e07dd4c3402ea1ce57f3c08e6f2142f5b448954a8"
 )
 
 PAYMENT_AMOUNT = 1 * CKB
@@ -103,18 +108,16 @@ class RevokedCommitmentSupportMixin:
 
     # ---- 合约 / 承诺布局 -------------------------------------------------
 
-    def _assert_contract_bytes(self, path):
-        """live commitment-lock 代码 cell 必须正好是 ``path`` 的字节。"""
+    def _assert_snapshot_commitment_lock(self):
+        """验证当前代码 cell 与固定 devnet 快照的部署产物一致。"""
         cell = self.contract_code_cell()
         live = bytes.fromhex(cell["output_data"][2:])
-        expected = path.read_bytes()
-        assert live == expected, (
-            f"live commitment-lock 与 {path} 不一致: "
-            f"live={len(live)} bytes sha256={hashlib.sha256(live).hexdigest()}, "
-            f"expected={len(expected)} bytes "
-            f"sha256={hashlib.sha256(expected).hexdigest()}"
+        live_hash = hashlib.sha256(live).hexdigest()
+        assert live_hash == SNAPSHOT_COMMITMENT_LOCK_SHA256, (
+            "live commitment-lock 与 data.2026.0929.tar.gz 的部署不一致: "
+            f"outpoint={cell['out_point']}, live={len(live)} bytes sha256={live_hash}, "
+            f"expected sha256={SNAPSHOT_COMMITMENT_LOCK_SHA256}"
         )
-        return cell
 
     def _lock_args(self, transaction):
         return bytes.fromhex(transaction["outputs"][0]["lock"]["args"][2:])
@@ -484,7 +487,7 @@ class TestFullHashRevokedLegacyByOldPeer(
     @pytest.mark.skip(reason="暂缓旧库升级：活动 Legacy 通道的监控节点待适配")
     def test_legacy_revoked_commitment_is_punished_by_head_watchtower(self):
         # --- 1. 确认快照已部署当前合约 ---
-        self._assert_contract_bytes(NEW_CONTRACT)
+        self._assert_snapshot_commitment_lock()
 
         # --- 2. 两个旧节点开 Legacy（57 字节）通道，避免 head 拒绝新建 Legacy ---
         self.select_peers(self.fiber1, self.fiber2, "legacy")
@@ -497,7 +500,7 @@ class TestFullHashRevokedLegacyByOldPeer(
         one_state_ago, payment_hash = self._revoke_previous_commitment(victim, punisher)
 
         # --- 4. 确认链上合约未变，两端节点未重启 ---
-        self._assert_contract_bytes(NEW_CONTRACT)
+        self._assert_snapshot_commitment_lock()
         self.assert_nodes_running()
 
         # --- 5. 原地迁移惩罚方旧库；同一通道由 head 的 watchtower 接管 ---
@@ -581,8 +584,8 @@ class TestFullHashRevokedV1(RevokedCommitmentSupportMixin, FullHashChannelSuppor
     # TEST-EVIDENCE-BEGIN: H32V2-11
     # Evidence | covered | 两个 head 节点（CURRENT_DEV）开通 V1 通道：双方都宣告
     # ONCHAIN_FULL_PAYMENT_HASH，被撤销承诺 lock args 为 58 字节且最后一字节 feature = 0x01。
-    # 开通前核对 live 代码 cell 是 NEW_CONTRACT，结束后再断言
-    # 仍是 NEW_CONTRACT 且两个节点没有重启，因此 V1 只在新合约下执行。付款撤销旧状态后回滚
+    # 开通前和结束后都核对 live 代码与快照里的部署一致，且两个节点没有重启。
+    # 付款撤销旧状态后回滚
     # self.fiber2 的 store 并强关，self.fiber1 的 watchtower 惩罚：断言集合与 Legacy 方向一致
     # （只消费被撤销 outpoint、重建惩罚方所有的撤销输出、容量/type 与被撤销 output[0] 一致、
     # 被撤销 cell 变 dead、cell deps 指向新合约、惩罚方钱包按真实矿工费到账、通道 Closed 且无
@@ -602,8 +605,8 @@ class TestFullHashRevokedV1(RevokedCommitmentSupportMixin, FullHashChannelSuppor
     # 300 秒周期检查后清除。
     # TEST-EVIDENCE-END: H32V2-11
     def test_v1_revoked_commitment_is_punished_by_head_watchtower(self):
-        # --- 1. V1 只在 head 合约下执行：开通前确保 live 代码 cell 是 NEW_CONTRACT ---
-        self._assert_contract_bytes(NEW_CONTRACT)
+        # --- 1. 开通前确认 live 代码与快照里的部署一致 ---
+        self._assert_snapshot_commitment_lock()
 
         # --- 2. 两个 head 节点协商出 V1（58 字节 + feature 0x01）通道 ---
         self.select_peers(self.fiber1, self.fiber2, "v1")
@@ -615,8 +618,8 @@ class TestFullHashRevokedV1(RevokedCommitmentSupportMixin, FullHashChannelSuppor
         # --- 3. 付款撤销 victim 的前一格承诺 ---
         one_state_ago, payment_hash = self._revoke_previous_commitment(victim, punisher)
 
-        # --- 4. 付款/撤销期间合约保持 NEW，两个节点都没有重启 ---
-        self._assert_contract_bytes(NEW_CONTRACT)
+        # --- 4. 付款/撤销期间合约与快照部署一致，两个节点都没有重启 ---
+        self._assert_snapshot_commitment_lock()
         self.assert_nodes_running()
 
         # --- 5. 回滚 victim store 并强关，让 head 的 watchtower 惩罚 V1 承诺 ---
@@ -633,8 +636,8 @@ class TestFullHashRevokedV1(RevokedCommitmentSupportMixin, FullHashChannelSuppor
         assert len(revoked_args) == V1_ARGS_LENGTH
         assert revoked_args[-1] == V1_FEATURE_BYTE
 
-        # --- 6. 惩罚后合约仍是 NEW，惩罚方通道收尾 Closed 且不带 WAITING_ONCHAIN_SETTLEMENT ---
-        self._assert_contract_bytes(NEW_CONTRACT)
+        # --- 6. 惩罚后再次核对快照里的部署，惩罚方通道收尾 Closed 且不带 WAITING_ONCHAIN_SETTLEMENT ---
+        self._assert_snapshot_commitment_lock()
         closed = self._wait_closed(punisher)
         assert closed["state"]["state_name"] == "Closed", closed
         assert SETTLEMENT_FLAG not in str(

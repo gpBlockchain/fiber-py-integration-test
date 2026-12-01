@@ -1,15 +1,20 @@
 """CKB 链上通道结算观察：精确消费关系、领取原像与逐所有者净额。"""
 
 import hashlib
+import logging
 import time
 
 from framework.config import DEFAULT_MIN_DEPOSIT_CKB
+from framework.fiber_rpc import FiberRPCTransportError
 from framework.helper.fiber_ops import (
     calculate_payment_hash,
     get_channel,
     wait_for_result,
 )
 from framework.helper.settlement_witness import CKB, SettlementWitness
+from framework.rpc import RPCClient
+
+LOGGER = logging.getLogger(__name__)
 
 
 def unpack_channel_outpoint(packed):
@@ -283,11 +288,31 @@ class ChannelSettlement:
         ]
         assert sender_principal + receiver_principal == chain["funding"]
         commitment_fee = chain["fee"]
-        expiry = max(int(t["expiry"], 16) / 1000 for t in edge["tlcs"])
+        expiry_ms = max(int(t["expiry"], 16) for t in edge["tlcs"])
+        expiry = expiry_ms / 1000
         deadline = time.monotonic() + max(0, expiry - now_s()) + 1800
+
+        def snapshot():
+            sender_expected = sender_principal - (chain["fee"] - commitment_fee)
+            return dict(
+                tlc_timeout_confirmed=chain["timed_out"],
+                held_tlc_shannons=edge["sent"],
+                sender_net_shannons=chain["net"][0],
+                sender_expected_shannons=sender_expected,
+                sender_balance_confirmed=chain["net"][0] == sender_expected,
+                receiver_net_shannons=chain["net"][1],
+                receiver_expected_pending_shannons=receiver_principal - commitment_fee,
+                residual_shannons=chain["funding"] - sum(chain["net"]) - chain["fee"],
+                total_fee_shannons=chain["fee"],
+                residual_outpoint=chain["outpoint"],
+            )
+
         while time.monotonic() < deadline:
+            previous = chain["outpoint"]
             self.advance(chain, payment_hash, edge["sent"], preimage, allow_claim=False)
             assert not chain["done"], f"收款方离线时原承诺已无待领输出: {chain}"
+            if previous != chain["outpoint"]:
+                LOGGER.info("TLC refund progress %s: %s", payment_hash, snapshot())
             sender_net = sender_principal - (chain["fee"] - commitment_fee)
             if chain["timed_out"] and chain["net"] == [sender_net, 0]:
                 assert chain["seen"] and not chain["claimed"]
@@ -297,8 +322,32 @@ class ChannelSettlement:
             remaining = expiry - now_s()
             time.sleep(min(30, remaining) if remaining > 0 else 5)
         raise AssertionError(
-            f"{payment_hash}: TLC 到期后 1800 秒内未确认全额退款: {chain}"
+            f"{payment_hash}: TLC 到期后 1800 秒内未确认全额退款: "
+            f"{snapshot()}; tlc_expiry_ms={expiry_ms}, "
+            f"cluster_time_ms={int(now_s() * 1000)}, "
+            f"commitment_delay_epoch={edge.get('commitment_delay_epoch')}, "
+            f"chain_timing={self._refund_chain_timing(chain['outpoint'])}"
         )
+
+    def _refund_chain_timing(self, outpoint):
+        """在等待失败时补充链上时序；短 RPC 截止时间确保不掩盖主断言。"""
+        client = RPCClient(self.ckb.url, timeout=2, try_count=1)
+        client.deadline = time.monotonic() + 5
+        timing = {}
+        try:
+            tip = client.get_tip_header()
+            timing["tip_height"] = tip["number"]
+            timing["tip_epoch"] = tip["epoch"]
+            timing["tip_median_time_ms"] = client.get_block_median_time(tip["hash"])
+            status = client.get_transaction(outpoint["tx_hash"])["tx_status"]
+            block_hash = status.get("block_hash")
+            if block_hash:
+                origin = client.call("get_header", [block_hash])
+                timing["residual_confirmed_height"] = origin["number"]
+                timing["residual_confirmed_epoch"] = origin["epoch"]
+        except Exception as exc:
+            timing["rpc_error"] = type(exc).__name__
+        return timing
 
     def assert_receiver_balance_pending(self, edge, outpoint, capacity):
         """对照指定输出和付款方原通道，独立核对未领取的余额与等待标志。"""
@@ -320,11 +369,33 @@ class ChannelSettlement:
         assert chain["net"] == [sender_net, receiver_capacity - receiver_fee], chain
         assert sum(chain["net"]) + chain["fee"] == chain["funding"]
         assert 0 <= chain["fee"] < CKB // 100
+        self.wait_closed_channel_settlement(edge["left"], edge["channel_id"])
+
+    def wait_closed_channel_settlement(self, fiber, channel_id):
+        """短暂连接失败可以重查，但必须实际读到原通道结清。"""
+        transport_failures = 0
+
+        def read():
+            nonlocal transport_failures
+            try:
+                settled = not self.closed_channel_waits_onchain(fiber, channel_id)
+            except FiberRPCTransportError as error:
+                transport_failures += 1
+                if transport_failures >= 3:
+                    raise
+                LOGGER.warning(
+                    "原通道 %s 的结清查询连接失败 (%s/3): %s",
+                    channel_id,
+                    transport_failures,
+                    error,
+                )
+                return False
+            transport_failures = 0
+            return settled
+
         wait_for_result(
-            f"原通道 {edge['channel_id']} 已关闭且不再等待链上结算",
-            lambda: not self.closed_channel_waits_onchain(
-                edge["left"], edge["channel_id"]
-            ),
+            f"原通道 {channel_id} 已关闭且不再等待链上结算",
+            read,
             timeout=660,
         )
 

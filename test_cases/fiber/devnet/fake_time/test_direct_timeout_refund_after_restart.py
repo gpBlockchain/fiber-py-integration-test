@@ -1,7 +1,10 @@
 """付款方退款不等于通道结清：重启后等对端领完余额（Fiber #1753）。"""
 
+from pathlib import Path
+
 from framework.basic_clock_fiber import BasicClockFiber
 from framework.basic_fiber import COMMIT_LOCK_CODE_HASH
+from framework.fiber_rpc import FiberRPCTransportError
 from framework.helper.channel_settlement import ChannelSettlement
 from framework.helper.fiber_ops import (
     calculate_payment_hash,
@@ -120,9 +123,13 @@ class TestDirectTimeoutRefundAfterRestart(BasicClockFiber):
         assert expiry_ms > self.cluster_clock.now_ms(), "原强关交易确认前 TLC 已到期"
         self.advance_time_to(expiry_ms + 1000, mine_epochs=1)
         self.wait_chain_median_time(expiry_ms)
-        receiver_cell, receiver_capacity = settlement.wait_direct_timeout_refund(
-            old, chain, payment_hash, preimage, now_s=self.cluster_clock.now_s
-        )
+        try:
+            receiver_cell, receiver_capacity = settlement.wait_direct_timeout_refund(
+                old, chain, payment_hash, preimage, now_s=self.cluster_clock.now_s
+            )
+        except AssertionError:
+            self.log_sender_tail(sender)
+            raise
         wait_for_result(
             "退款后旧付款 Failed 且无原像",
             lambda: old_payment_status() == "Failed",
@@ -141,9 +148,13 @@ class TestDirectTimeoutRefundAfterRestart(BasicClockFiber):
 
         # 5. B 领回原有份额：按实际费用对账，再查原通道 Closed 且已清除等待标志。
         start_fiber(receiver)
-        settlement.wait_refunded_channel_close(
-            old, chain, payment_hash, preimage, receiver_capacity
-        )
+        try:
+            settlement.wait_refunded_channel_close(
+                old, chain, payment_hash, preimage, receiver_capacity
+            )
+        except (AssertionError, FiberRPCTransportError):
+            self.log_sender_tail(sender)
+            raise
 
         # 6. 不重付旧款；用不同哈希向 C 发送一笔 1 CKB keysend，检查两端余额和锁定。
         healthy_peers = (sender, healthy)
@@ -173,3 +184,16 @@ class TestDirectTimeoutRefundAfterRestart(BasicClockFiber):
                 == int(row["remote_balance"], 16) - delta
             )
         assert old_payment_status() == "Failed"
+
+    def log_sender_tail(self, sender):
+        # CI 的 pytest 报告保留付款方尾日志；不依赖 teardown 后的节点目录。
+        log_path = Path(sender.tmp_path) / "node.log"
+        try:
+            with log_path.open("rb") as node_log:
+                node_log.seek(max(0, log_path.stat().st_size - 16_384))
+                self.logger.warning(
+                    "PSET-01 sender node.log tail:\n%s",
+                    node_log.read(16_384).decode(errors="replace"),
+                )
+        except OSError as error:
+            self.logger.warning("PSET-01 sender node.log unavailable: %s", error)
