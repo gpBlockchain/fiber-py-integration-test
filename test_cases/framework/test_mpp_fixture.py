@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from test_cases.fiber.devnet.send_payment.mpp import mpp_fixture as fixture
+from framework.fiber_rpc import FiberRPCTransportError
 from framework.helper.fiber_ops import clear_bootnodes, calculate_payment_hash
 from framework.helper.channel_settlement import ChannelSettlement
 from framework.helper.settlement_witness import (
@@ -227,6 +228,31 @@ def test_closed_channel_wait_does_not_treat_a_missing_channel_as_finished():
         waiting(fiber, "original")
 
 
+def test_closed_channel_wait_retries_transient_rpc_only(monkeypatch):
+    from framework.helper import fiber_ops
+
+    monkeypatch.setattr(fiber_ops.time, "sleep", Mock())
+    settlement = ChannelSettlement(Mock(), "commitment")
+    fiber = Mock()
+    connection_error = FiberRPCTransportError("temporary disconnect")
+    poll = Mock(side_effect=[True, connection_error, False])
+    monkeypatch.setattr(settlement, "closed_channel_waits_onchain", poll)
+    settlement.wait_closed_channel_settlement(fiber, "original")
+    assert poll.call_count == 3
+
+    poll.reset_mock(side_effect=True)
+    poll.side_effect = connection_error
+    with pytest.raises(FiberRPCTransportError, match="temporary disconnect"):
+        settlement.wait_closed_channel_settlement(fiber, "original")
+    assert poll.call_count == 3
+
+    poll.reset_mock(side_effect=True)
+    poll.side_effect = AssertionError("missing old channel")
+    with pytest.raises(AssertionError, match="missing old channel"):
+        settlement.wait_closed_channel_settlement(fiber, "original")
+    assert poll.call_count == 1
+
+
 @pytest.mark.parametrize("unlock_type", [0, 0xFE, 0xFF])
 def test_chain_timeout_requires_the_target_tlc_unlock(unlock_type):
     # 同一个输入、TLC 和净到账；唯一变量是消费见证选择了 TLC 还是单方余额。
@@ -397,3 +423,52 @@ def test_timeout_refund_uses_cluster_expiry_and_real_poll(monkeypatch):
     timer.sleep.assert_called_once_with(5)
     timer.time.assert_not_called()
     ckb.generate_epochs.assert_called_once_with("0x1", wait_time=0)
+
+
+def test_refund_timeout_reports_tlc_and_sender_balance_separately(monkeypatch, caplog):
+    from framework.helper import channel_settlement as module
+
+    timer = Mock()
+    timer.monotonic.side_effect = [10, 11, 1811]
+    monkeypatch.setattr(module, "time", timer)
+    observer = ChannelSettlement(Mock(), "commitment")
+    deposit = module.DEFAULT_MIN_DEPOSIT_CKB
+    edge = dict(
+        before=[dict(local_balance="0x64"), dict(local_balance="0x32")],
+        sent=20,
+        tlcs=[dict(expiry=hex(14_400_000))],
+    )
+    residual = {"tx_hash": "residual", "index": "0x0"}
+    chain = dict(
+        version="v1",
+        funding=2 * deposit + 150,
+        fee=1,
+        net=[0, 0],
+        done=False,
+        seen=False,
+        claimed=False,
+        timed_out=False,
+        outpoint={"tx_hash": "initial", "index": "0x0"},
+    )
+
+    def advance(chain, *args, **kwargs):
+        chain.update(timed_out=True, seen=True, net=[19, 0], fee=2, outpoint=residual)
+
+    monkeypatch.setattr(observer, "advance", advance)
+    timing = Mock(return_value={"tip_epoch": "0x1"})
+    monkeypatch.setattr(observer, "_refund_chain_timing", timing)
+    with caplog.at_level("INFO"), pytest.raises(AssertionError) as error:
+        observer.wait_direct_timeout_refund(
+            edge, chain, "hash", None, now_s=lambda: 14_401
+        )
+
+    message = str(error.value)
+    assert "'tlc_timeout_confirmed': True" in message
+    assert "'sender_balance_confirmed': False" in message
+    assert "'sender_net_shannons': 19" in message
+    assert f"'sender_expected_shannons': {deposit + 99}" in message
+    assert f"'residual_shannons': {2 * deposit + 129}" in message
+    assert "tlc_expiry_ms=14400000, cluster_time_ms=14401000" in message
+    assert "chain_timing={'tip_epoch': '0x1'}" in message
+    assert sum("TLC refund progress" in text for text in caplog.messages) == 1
+    timing.assert_called_once_with(residual)

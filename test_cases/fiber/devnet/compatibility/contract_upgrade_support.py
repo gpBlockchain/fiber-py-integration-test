@@ -176,7 +176,7 @@ class ContractUpgradeSupport(SharedFiberTest):
     def contract_code_cell(self):
         """当前链上的 commitment-lock 代码 cell。
 
-        默认 devnet 快照（`source/fiber/data.2026.0914.tar.gz`）已部署升级后的合约，
+        FiberTest 的 devnet 快照已部署合约，
         因此普通行为用例不需要再提交一次升级交易，直接复用这个 cell 作 code dep 断言。
         """
         script = {
