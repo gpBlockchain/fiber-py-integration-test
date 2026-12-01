@@ -14,33 +14,32 @@ PR 的四个 Rust 测试已经检查记录生命周期、恢复时保留有效�
 
 ## 需要你决定
 
-- 本批 `PR1705-01`、`PR1705-02` 的升级场景、CKB / UDT 变体、预期和优先级已获用户明确确认。升级后行为属于依据现有转发/恢复语义提出的兼容性验收口径（Spec 保留 inference 来源）。两个用例的 CKB/UDT 变体均已实现并通过；本批无待确认项。
-- 内部记录数量与内存增长不作为本批验收指标；旧版到目标版的在途恢复是本批重点。旧版本按用户要求只使用仓库已有的 0.9.1，升级目标为 CURRENT_DEV；正常启动所需数据库迁移纳入升级步骤。强制 kill、链上强关、MPP、多 trampoline 不计入这两条用例。
+本批 `PR1705-01/02` 面向 `CURRENT_DEV` 的升级调整已获用户明确确认：四个 CI 入口仍是「兑现／取消 × CKB／UDT」。因 `CURRENT_DEV` 为 V2-only 且最低升级起点为 `v0.10.1`（`20260925120000`），两条用例统一改为三节点先用正式 `v0.10.1` 建 V2 通道并产生转发历史和在途持单，再只将中继 T 原地升级为 `CURRENT_DEV`（A/C 保持 `v0.10.1`），由 `CURRENT_DEV` 真正接手完成原持单的兑现与取消并维持同哈希本地发票隔离。
 
 ## 用例
 
 公共前提与操作：
 
 - 拓扑 A→T→C，A 为付款方、T 为唯一 trampoline，C 为收款方；没有其他通往 C 的通道。A→T 公开，T→C 私有。每次付款显式使用 `send_payment.trampoline_hops=[T]`；CKB / UDT 分别建立隔离通道，三节点统一使用相应资产，`ckb_hash`，单 part、单付款串行操作。
-- 先全部使用仓库已有 `FiberConfigPath.V091_DEV`（0.9.1）。经 RPC 成功结算一张 C 发票，再使另一张 C hold 发票到达 Received 后取消并确认 Failed。再成功付款一次，推动历史失败记录按正常协议收尾；若对应失败 TLC 仍存在，只要求确认移除、不要求列表清空。用成功历史保证经过旧版已知的遗留记录产生路径，不读取或改写数据库来断言记录存在。
+- 每种资产在独立目录运行：三节点均由正式 `v0.10.1`（`V0101_DEV`）启动并建立有效 V2 通道（核对双方声明 `CHANNEL_V2`），先制造成功、Received 后取消失败、再次成功的真实转发历史；每次付款 hash 独立。观察历史不需要检查内部队列。
 - 在同一通道发起新的 C hold 发票付款 H：C 只接收 payment_hash、无原像，allow_trampoline_routing=true、allow_mpp=false。待 C Received、两跳对应 H 的 TLC 均 Committed 后，T 通过 new_invoice 创建同哈希、同资产的本地 Open hold 发票，不存入原像。这是稳定的业务等待状态，不截取消息竞态窗口。
-- 在发起 H 前记录四侧余额；持单后记录两跳 TLC 的 hash、方向、ID、金额、expiry。正常停止 T，等进程退出，保留原数据目录；仅用仓库 `FiberConfigPath.CURRENT_DEV` 启动 T 原目录，经现有 `start_with_confirm(confirm="y")` 回答正常迁移确认，A/C 保持 0.9.1。密钥、配置、链和合约不变。恢复原 channel_id 到 ChannelReady 后，确认 C 仍 Received、T 本地发票仍 Open，再执行各行结算/取消。
-- 每条每资产预计 4–8 分钟（含环境准备、不含编译）。RPC 轮询 0.5 秒，开通/图同步/恢复/结果收敛各自上限 120 秒，回归代码沿用各步骤的有界等待。通道使用默认 1 epoch commitment delay；C 的 hold 发票显式设 expiry=3600 秒、final_expiry_delta=86400000 毫秒，付款 tlc_expiry_limit=172800000 毫秒。升级前，核对公开 TLC expiry 减当前时间、再减该通道的提前移除裕量（commitment delay 的 2/3 加 CHECK_CHANNELS_INTERVAL），至少仍有 10 分钟；不足则判准备失败。检查以扣除裕量后的时间为准。
+- 付款前记录四侧余额；持单后记两边的 ID/outpoint、H 的方向/TLC ID、金额和 expiry。停 T 并备份后，仅将 T 原地升级到 `CURRENT_DEV`（A/C 留在 `v0.10.1`，与 `CURRENT_DEV` 在 V2 上互通）；`CURRENT_DEV` 对 T 原库预检并实际启动、重连原两条通道后才让 C 动作。恢复后均先验原通道 ID/outpoint 不变、原 H 仍在两跳 Committed、C 为 Received、T 同哈希本地发票仍 Open；不重新发款。兑现和取消分别建独立目录，每条只有一个目标持单；只复用拓扑代码，不共用状态。
+- 每条每资产预计 4–10 分钟（含环境准备、不含编译）。RPC 轮询 0.5 秒，开通/图同步/恢复/结果收敛各自上限 120 秒，回归代码沿用各步骤的有界等待。通道使用默认 1 epoch commitment delay；C 的 hold 发票显式设 expiry=3600 秒、final_expiry_delta=86400000 毫秒，付款 tlc_expiry_limit=172800000 毫秒。升级前，核对公开 TLC expiry 减当前时间、再减该通道的提前移除裕量（commitment delay 的 2/3 加 CHECK_CHANNELS_INTERVAL），至少仍有 10 分钟；不足则判准备失败。检查以扣除裕量后的时间为准。
 - 时间依据：release 的 1 epoch 为 4 小时，默认 final_expiry_delta 约 160 分钟，已经接近提前移除裕量，故本批明确加长。无原像 hold 初始记录用 min(发票到期、TLC 到期)，但发票 Received 后忽略 hold timer，真正上限由通道提前到期检查决定；有原像 MPP 的 120 秒 release / 20 秒 debug 常量不适用于本批。编译常量不作运行时调短。升级前检查仓库已有二进制，持单期间不编译。
 - 后续健康付款使用新 hash、同一 A→T→C 路径，必须真实成功。取消后允许协议自身重试，但全部尝试必须在结果窗口内结束；不套外层重发 helper，不把等待超时当作取消成功。
 
 <!-- TEST-CASES-BEGIN -->
 | 用例 | 场景 | 预期结果 | 防止的问题 | 优先级 |
 | --- | --- | --- | --- | --- |
-| `PR1705-01` | - [x] A→T→C 在旧版已有成功和取消失败的转发历史；C 持有新付款 H、T 有同哈希 Open 发票时，保留数据升级 T，再由 C 提交正确原像；CKB/UDT 分别执行，预计各 4–8 分钟 | A 的 H 成功且原像正确，C 发票 Paid，T 同哈希发票仍 Open；两跳资金只按该笔金额转移一次、H 的已记录 TLC 退出在途，通道保持可用且后续新付款成功 | 升级误清在途转发依据，导致付款卡住、中间节点发票误结算或重复划款 | P0 |
-| `PR1705-02` | - [x] A→T→C 在旧版已有成功和取消失败的转发历史；C 持有新付款 H、T 有同哈希 Open 发票时，保留数据升级 T，再由 C 取消 H；CKB/UDT 分别执行，预计各 4–8 分钟 | C 发票 Cancelled，A 的 H 最终 Failed 且无原像，T 同哈希发票仍 Open；H 不改变两跳结算余额、相关 TLC 不再占用资金，通道保持可用且后续新付款成功 | 清理历史失败记录时影响仍在途的付款，或失败处理反复执行造成资金占用、通道不可用 | P1 |
+| `PR1705-01` | - [x] 三节点由 v0.10.1 建 A→T→C 两条 V2 通道并产生成功和取消转发历史，C 持 H、T 有同哈希 Open 发票；保留原目录仅将中继 T 原地升级到 CURRENT_DEV 后，由 C 兑现原款（CKB/UDT 各预计 4–10 分钟） | T 原地升级并重连原两条通道后，原 H 仍在途；C 兑现后 A 取得正确原像且 Success、C Paid、T 本地发票仍 Open；两跳净额及转发费只变一次、原 TLC 退出在途，后续新转发成功 | T 升级后丢失在途转发恢复能力，或误付中继自己的同哈希本地发票 | P0 |
+| `PR1705-02` | - [x] 相同 v0.10.1 V2 拓扑、历史与资产，C 收到独立持单 H 且 T 有同哈希 Open 发票；仅将中继 T 原地升级到 CURRENT_DEV 后，由 C 取消原款（CKB/UDT 各预计 4–10 分钟） | C Cancelled、A Failed 且无原像，T 本地发票仍 Open；两跳不再占款且结算余额不变，原 UDT 的 CKB funding 容量不变，后续同一路径新付款成功 | 用发送前失败冒充取消退款，或升级后取消转发导致永久占款 | P1 |
 <!-- TEST-CASES-END -->
 
 ## 测试树
 
 <!-- TEST-TREE-BEGIN -->
 - trampoline 转发结束与旧数据恢复
-  - 真实 0.9.1 数据：已有成功转发、取消失败转发，同时有另一笔稳定持单
+  - v0.10.1 有效 V2 通道已有成功/失败历史和真实持单，仅将中继 T 原地升级至 CURRENT_DEV
     - 保留数据升级 T，保留有效转发的结算能力
       - C 结算：PR1705-01 [primary] -> SPEC-01
       - C 取消：PR1705-02 [primary] -> SPEC-01
@@ -50,17 +49,17 @@ PR 的四个 Rust 测试已经检查记录生命周期、恢复时保留有效�
   - [not_applicable] 成功/失败删除时记录数量、未确认失败的精确剪枝边界、恢复后的记录集合 — 不符合本仓库用例偏好：需要内部状态/精确消息顺序，PR 自带 Rust 测试已覆盖
   - [not_applicable] 新版单次转发的同哈希本地发票隔离和直达收款 — PR 自带进程内测试已覆盖；现有 PR1672-04 另有真实直达对照，不新增重复行
   - [not_applicable] REMOVE 位只应用一次 — base 已在调用前设置同一标记；新增调用后补记的幂等性不单独伪装成新的外部行为
-  - [unanalysed] 其他旧版本、链上恢复、kill 中断、MPP、多 trampoline — 本批限定 0.9.1 创建的通道与正常升级；扩展时从版本兼容、offline_restore_mode、恢复后的 payment owner 与对应现有测试进入
+  - [unanalysed] 其他旧版本、链上恢复、kill 中断、MPP、多 trampoline — 本批限定 v0.10.1 V2 通道与中继单端正常升级；扩展时从版本兼容、offline_restore_mode、恢复后的 payment owner 与对应现有测试进入
   - [pending] 泄漏规模与性能收益 — RPC 未暴露遗留记录数，PR 没有给出资源阈值；若需要性能验收，先定义固定工作量、稳定资源指标和可接受变化
 <!-- TEST-TREE-END -->
 
 ## Spec
 
 ### SPEC-01：升级恢复既有通道时，在途转发仍可结束且通道继续可用
-- Condition: 0.9.1 创建的通道含历史成功/失败转发，同时有公开 RPC 可观测的已承诺 hold 付款；正常停机，使用 CURRENT_DEV 迁移并恢复同一节点目录。
-- Expected: 由 C 决定的结算或取消结果最终返回 A；未结束转发不因历史记录清理而失去恢复能力；结果完成后同一路径的新付款成功。
-- Observable: 原 channel_id、ChannelReady、A get_payment、C get_invoice、两跳对应 TLC 的状态/资金占用，以及新的独立付款结果。
-- Basis: [恢复时仅保留仍有 TLC 的记录](https://github.com/nervosnetwork/fiber/blob/f2f06c48d1002cef2ddd9130974fcd086f8e6dad/crates/fiber-lib/src/fiber/channel.rs#L8143-L8151)，[恢复入口](https://github.com/nervosnetwork/fiber/blob/f2f06c48d1002cef2ddd9130974fcd086f8e6dad/crates/fiber-lib/src/fiber/channel.rs#L5250-L5265)，既有 recover_pending_forward_tlcs 保留 trampoline payment owner 的逻辑；端到端升级验收为推断。
+- Condition: 三节点在 v0.10.1 上建立 V2 通道并形成两跳成功、取消转发历史，另一笔原 TLC 仍在途；仅将中继 T 原地升级为 CURRENT_DEV（A/C 留在 v0.10.1）。
+- Expected: CURRENT_DEV 预检并成功迁移 T 原库，与原对端重连后保留原通道与在途转发，C 兑现或取消原款均可正确收尾，且后续新转发继续成功。
+- Observable: 原 channel_id/outpoint、ChannelReady、A get_payment、C get_invoice、两跳对应 TLC 的状态/资金占用，以及新的独立付款结果。
+- Basis: [恢复时仅保留仍有 TLC 的记录](https://github.com/nervosnetwork/fiber/blob/f2f06c48d1002cef2ddd9130974fcd086f8e6dad/crates/fiber-lib/src/fiber/channel.rs#L8143-L8151)，[恢复入口](https://github.com/nervosnetwork/fiber/blob/f2f06c48d1002cef2ddd9130974fcd086f8e6dad/crates/fiber-lib/src/fiber/channel.rs#L5250-L5265)，既有 recover_pending_forward_tlcs 保留 trampoline payment owner 的逻辑；结合 CURRENT_DEV 的 v0.10.1 升级起点与 V2-only 要求。
 - Source: inference
 - Testing: required
 
@@ -78,7 +77,7 @@ PR 的四个 Rust 测试已经检查记录生命周期、恢复时保留有效�
 
 **实际入口。** 未修改的 FNN 通过 new_invoice、send_payment、get_payment、get_invoice、list_channels、settle_invoice、cancel_invoice 和正常进程启停驱动。每个窗口轮询新 RPC 结果，既检查 A 的终态，也检查 T/C 状态与金额，避免仅凭发送请求返回判断成功。T→C 私有且显式 trampoline_hops 可排除普通直达路由。
 
-**证明边界。** 是真实节点升级端到端兼容性设计；不读取 waiting_forward_tlc_tasks、不改数据库、不使用 attack fnn 或测试钩子。即使 0.9.1 原样重启也通过，仍是有效的升级回归，但不构成泄漏修复的差分证据。没有给“历史记录一定仍在磁盘”作超出公开接口能力的断言。
+**证明边界。** 是真实节点升级端到端兼容性设计；不读取 waiting_forward_tlc_tasks、不改数据库、不使用 attack fnn 或测试钩子。即使 v0.10.1 原样重启也通过，仍是有效的升级回归，但不构成泄漏修复的差分证据。没有给“历史记录一定仍在磁盘”作超出公开接口能力的断言。
 
 ## 变更依据与现有覆盖
 
@@ -97,7 +96,7 @@ PR 自带四个测试：test_failed_tlc_pruning_only_drops_confirmed_forward_mar
 - `PR1672-02/03/04` 均仅各一处映射，在 test_cases/fiber/devnet/settle_invoice/test_pr1672_forwarded_local_invoice.py。02/03 通过 send_payment_with_router 做普通转发，无 trampoline_hops；04 是本地直达对照。原有断言仍适用，均不等于本批升级覆盖。
 - `PR1673-02` 仅一处映射，在 test_cases/fiber/devnet/security/test_poc_trampoline_inner_hash_algorithm_mismatch.py；已有两跳资金断言可参考，但整个文件使用 attack/debug 夹具，不直接当本批未修改节点的验证。
 - trampoline_routing/test_same_invoice_race.py 与 test_same_invoice_mpp_overpay.py 已检查失败后再次付款；没有版本升级或同哈希本地发票前提，且部分分支把 send_payment 抛错直接记为失败，复用前需保留本批“已真正到达下游”的前提。
-- `PR1705-01`、`PR1705-02` 映射至 test_cases/fiber/devnet/trampoline_routing/test_trampoline_upgrade_forward.py，分别对应升级后结算/取消方法，均由 CKB/UDT 两个类执行。公共 helper 只复用旧版转发历史、持单和升级准备，结算/退款断言保留在各用例方法中。复选框只表示映射存在，执行结果独立记录。现有 CI 的 fiber_test_trampoline_routing_one_way job 包含该分类，沿用 prepare 产物中的 0.9.1/current；download_fiber.py 已包含 0.9.1，无需 PR 专用构建；通用 make fiber_test 的显式目录列表没有 trampoline_routing，本阶段保留其原范围。
+- `PR1705-01`、`PR1705-02` 映射至 test_cases/fiber/devnet/trampoline_routing/test_trampoline_upgrade_forward.py，分别对应升级后结算/取消方法，均覆盖 CKB/UDT 两个资产变体（核对 `CHANNEL_V2`、升级前 `--check-validate` 预检与 `channel_outpoint` 不变，并按 `AGENTS.md` 第 6 节解耦具体测试类继承）。复选框只表示映射存在，执行结果独立记录。现有 CI 的 fiber_test_trampoline_routing_one_way job 包含该分类，沿用 `download_fiber.py` 已包含的 `v0.10.1` 与 `CURRENT_DEV`，无需 PR 专用构建；通用 make fiber_test 的显式目录列表没有 trampoline_routing，本阶段保留其原范围。
 
 环境核对：测试仓库 HEAD `004e5132bbc00e0b1c0c150fd1a6c06b96395a87`，既存修改保留。本地 fiber 工作区在 `4319344528ded25e9c024a66f6783736387d21a9` 且含其他修改，本次未切换；分析使用固定 base Git 对象、GitHub head 文件与完整 PR diff。长期回归使用 download/fiber/current/fnn，本次版本输出为 `fnn Fiber v0.10.0-rc1 (7aa1d5d 2026-11-09)`；0.9.1 输出为 `fnn Fiber v0.9.1 (9a561b3 2026-09-10)`。执行记录单独保存两个实际二进制的哈希；本地 fiber checkout 仅为源码环境记录，其提交不等同于 current 的构建来源。
 

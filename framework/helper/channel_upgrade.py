@@ -1,5 +1,6 @@
 """旧通道迁移的运维操作和取样。只用已发布的节点接口及 CKB 交易池。"""
 
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -48,6 +49,42 @@ def attach_saved_fiber(peer, builds):
     assert (
         info["commit_hash"] == revision and address in info["addresses"]
     ), f"RPC {peer.rpc_port} 的节点身份或构建与 {home} 不符"
+
+
+def _preflight(peer, target):
+    cmd = [
+        Path(get_project_root()) / target.fiber_bin_path,
+        "-c",
+        peer.fiber_config_path,
+        "-d",
+        peer.tmp_path,
+        "--check-validate",
+    ]
+    result = subprocess.run(
+        cmd,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=90,
+        env={**os.environ, "FIBER_SECRET_KEY_PASSWORD": "password0", **peer.extra_env},
+    )
+    return result
+
+
+def migrate_stopped_store(peer, target):
+    """预检并实际迁移同一原目录；不假设旧通道迁移后还出现在列表。"""
+    preflight = _preflight(peer, target)
+    assert preflight.returncode == 0, preflight.stdout[-3500:]
+    peer.fiber_config_enum = target
+    with (Path(peer.tmp_path) / "node.log").open("rb") as log:
+        log.seek(0, os.SEEK_END)
+        start_with_confirm(peer, fnn_log_level="info", timeout=90)
+        migration = log.read()
+    info = peer.get_client().node_info()
+    print(
+        f"原库预检通过且 RPC 就绪：port={peer.rpc_port} {info['version']} ({info['commit_hash']})"
+    )
+    return migration
 
 
 def state_flags(row):

@@ -241,6 +241,99 @@ class ChannelSettlement:
                 chain["claimed"] = True
         return chain["done"]
 
+    def wait_commitments_spent(self, chains, timeout=660):
+        """并行观察每条原承诺直至不再有派生锁；不以第一笔交易代替所有通道。"""
+
+        def observe():
+            for chain in chains:
+                if not chain["done"]:
+                    self._next_confirmed_spend(chain)
+            if all(chain["done"] for chain in chains):
+                return True
+            self.ckb.generate_epochs("0x1", wait_time=0)
+
+        wait_for_result("所有指定承诺的最终消费", observe, timeout)
+
+    def assert_outbound_tlc_payouts(self, chain, pending, preimage):
+        """逐次匹配原出向 TLC；同 hash、同金额的多片也必须各有一次正确归属。"""
+        assert (
+            pending and chain["version"] == "v1" and chain["done"] and chain["spends"]
+        )
+        # CKB 的绝对时间锁以秒编码；Fiber RPC 给出毫秒。保留重复项，不按 hash 去重。
+        expected = [
+            (
+                bytes.fromhex(t["payment_hash"][2:]),
+                int(t["amount"], 16),
+                0x4000000000000000 | (int(t["expiry"], 16) // 1000),
+            )
+            for t in pending
+        ]
+        beneficiary = chain["locks"][0 if preimage is None else 1]
+        secret = None if preimage is None else bytes.fromhex(preimage[2:])
+        remaining = None
+        for previous, tx, witness, _ in chain["spends"]:
+            # 链上没有 RPC 的 TLC ID。首笔核对原快照；后续用完整条目区分同 hash、
+            # 金额和到期点的分片，保证每一片只按其派生钥匙出现一次。
+            entries = [
+                (
+                    t.payment_hash,
+                    t.amount,
+                    t.expiry,
+                    t.tlc_type,
+                    t.local_pubkey_hash,
+                    t.remote_pubkey_hash,
+                )
+                for t in witness.tlcs
+            ]
+            if remaining is None:
+                assert sorted(e[:3] for e in entries) == sorted(expected), previous
+            else:
+                assert sorted(entries) == sorted(remaining), (
+                    previous,
+                    entries,
+                    remaining,
+                )
+            unlocked = set()
+            party_unlock = False
+            for u in witness.unlocks:
+                if u.unlock_type in (0xFE, 0xFF):
+                    assert u.preimage is None
+                    party_unlock = True
+                    continue
+                i = u.unlock_type
+                assert i < len(entries) and i not in unlocked, (previous, i)
+                assert u.preimage == secret, (previous, i)
+                if preimage is not None:
+                    algo = "sha256" if witness.tlcs[i].tlc_type & 2 else "ckb_hash"
+                    assert (
+                        calculate_payment_hash(preimage, algo)
+                        == "0x" + entries[i][0].hex()
+                    )
+                unlocked.add(i)
+            # 最后一方可在到期后扫回余额和余下的 TLC；不能当作有原像的领取。
+            if previous == chain["outpoint"] and party_unlock and secret is None:
+                unlocked.update(range(len(entries)))
+            if unlocked:
+                outputs = [
+                    o
+                    for o in tx["outputs"]
+                    if o["lock"]["code_hash"] != self.commitment_lock_code_hash
+                ]
+                assert outputs and all(o["lock"] == beneficiary for o in outputs), tx[
+                    "hash"
+                ]
+                if secret is None:
+                    block = self.ckb.get_transaction(tx["hash"])["tx_status"][
+                        "block_hash"
+                    ]
+                    parent = self.ckb.get_block(block)["header"]["parent_hash"]
+                    median = int(self.ckb.get_block_median_time(parent), 16) // 1000
+                    assert all(
+                        entries[i][2] <= 0x4000000000000000 + median for i in unlocked
+                    )
+            remaining = [entry for i, entry in enumerate(entries) if i not in unlocked]
+        assert not remaining, ("原 TLC 未全部领取/退款", remaining)
+
     def settlement_fees_by_owner(self, chain):
         """按各消费的付费输入归属矿工费；末笔领款方收到扣掉承诺交易费的余款。"""
         assert chain["done"] and chain["spends"]

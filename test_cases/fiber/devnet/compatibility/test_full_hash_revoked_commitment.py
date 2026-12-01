@@ -1,7 +1,7 @@
-"""H32V2-11：在已部署的 commitment-lock 上验证节点对已撤销承诺的处理。
+"""H32V2-11：CURRENT_DEV 的 Watchtower 在已部署的 commitment-lock 上处理已撤销承诺。
 
-保留两种原有的节点配置：旧节点先开 Legacy 通道、监控方再升级至 CURRENT_DEV；
-以及双方 CURRENT_DEV 新开通道。旧库迁移场景沿用已有跳过标记。
+保留两种节点配置：两个 v0.10.1 节点先开 V2（58 字节）通道并撤销旧承诺、仅监控方原地升级至
+CURRENT_DEV 后惩罚回滚广播旧承诺的 v0.10.1 对端；以及双方 CURRENT_DEV 新开 V2 通道并执行惩罚。
 
 共同前提：
 - 承诺版本只由开通时的 P2P 特性宣告决定，与链上部署哪份合约无关。
@@ -37,17 +37,16 @@ import hashlib
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
-import pytest
-
+from framework.helper.channel_upgrade import migrate_stopped_store
+from framework.helper.fiber_ops import back_up_stopped_fibers
 from framework.test_fiber import FiberConfigPath
 from framework.util import ckb_hasher
-from test_cases.fiber.devnet.migration._helpers import start_with_confirm
 from test_cases.fiber.devnet.compatibility.contract_upgrade_support import (
     CKB,
-    ROOT,
     FullHashChannelSupport,
 )
 
@@ -411,16 +410,36 @@ class RevokedCommitmentSupportMixin:
         # unlock_count=0 说明撤销路径没有按 TLC 结算，也没有解锁列表；SettlementWitness
         # 描述的是 settlement 分支，会拒绝这 121 字节尾随结构，所以这里按原始形状断言。
 
-        # 惩罚方钱包按真实矿工费收到撤销输出：净增量 = 输出容量 - 惩罚交易矿工费。
+        # 惩罚方钱包按精确链费方程收到撤销输出：净增量 == 输出容量 - 惩罚交易实际矿工费。
+        retribution_inputs = [
+            self.ckb.get_transaction(item["previous_output"]["tx_hash"])["transaction"][
+                "outputs"
+            ][int(item["previous_output"]["index"], 16)]
+            for item in retribution["inputs"]
+        ]
+        assert all(c["lock"] == punisher_lock for c in retribution_inputs[1:]), (
+            retribution_inputs[1:],
+            punisher_lock,
+        )
+        assert all(c["lock"] == punisher_lock for c in retribution["outputs"]), (
+            retribution["outputs"],
+            punisher_lock,
+        )
+        retribution_fee = sum(int(c["capacity"], 16) for c in retribution_inputs) - sum(
+            int(c["capacity"], 16) for c in retribution["outputs"]
+        )
+        assert 0 < retribution_fee < CKB // 100, retribution_fee
+
         recovered = (
             self.wallet_balances()[PUNISHER_BALANCE_INDEX]
             - wallet_before[PUNISHER_BALANCE_INDEX]
         )
         returned = int(returned_output["capacity"], 16)
-        assert returned - CKB // 100 <= recovered <= returned, (
+        assert recovered == returned - retribution_fee, (
             wallet_before,
             self.wallet_balances(),
-            returned_output,
+            returned,
+            retribution_fee,
         )
         assert recovered > 0, (wallet_before, self.wallet_balances())
         return revoked, retribution
@@ -429,9 +448,9 @@ class RevokedCommitmentSupportMixin:
 class TestFullHashRevokedLegacyByOldPeer(
     RevokedCommitmentSupportMixin, FullHashChannelSupport
 ):
-    """H32V2-11（旧证据）: 旧节点广播 57 字节 Legacy 已撤销承诺，head 节点惩罚。"""
+    """H32V2-11（跨版本升级监控）: v0.10.1 建 V2 并撤销旧承诺，惩罚方升 CURRENT_DEV 后惩罚回滚对端。"""
 
-    fiber_version = FiberConfigPath.V091_DEV
+    fiber_version = FiberConfigPath.V0101_DEV
     ckb_rpc_port, ckb_p2p_port = 24614, 24615
     fiber1_rpc_port, fiber1_p2p_port = 24628, 24627
     fiber2_rpc_port, fiber2_p2p_port = 24629, 24630
@@ -453,11 +472,6 @@ class TestFullHashRevokedLegacyByOldPeer(
         ):
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", port))
-        # Legacy 样本必须来自固定的 PR base 二进制 9a561b3。
-        version = subprocess.check_output(
-            [ROOT / FiberConfigPath.V091_DEV.fiber_bin_path, "--version"], text=True
-        )
-        assert "9a561b3" in version, version
         super().setup_class()
         cls.ckb = cls.node.getClient()
 
@@ -465,72 +479,63 @@ class TestFullHashRevokedLegacyByOldPeer(
         self.processes = self.node_processes()
 
     # TEST-MAP: H32V2-11
-    # TEST-EVIDENCE-BEGIN: H32V2-11
-    # Evidence | covered | 两个旧节点（V091_DEV，9a561b3）开通 57 字节 Legacy 通道；
-    # 付款撤销旧状态后，只把惩罚方旧库迁移到 head，保持原 channel_id/outpoint。
-    # 版本来自开通时 P2P 特性宣告，不是链上合约。
-    # 原有节点迁移流程保留；全程使用已部署的 commitment-lock。链上结果核对：retribution
-    # 只消费该承诺 outpoint（恰好 1 个 input 指向它且是首个 input），重建 RAA 时记录的撤销
-    # 输出（惩罚方 shutdown script 所有，capacity/type 与被撤销承诺 output[0] 一致），被撤销
-    # cell 变 dead，cell deps 指向升级后的合约代码，witness 是 121 字节撤销形状
-    # （unlock_count=0、大端 commitment number 不小于被撤销 lock args[28..36]、其后 x-only 聚合
-    # 公钥的 blake2b_256 前 20 字节等于 lock args 前 20 字节）。惩罚方钱包按真实矿工费收到该
-    # 输出，通道最终 Closed 且不带 WAITING_ONCHAIN_SETTLEMENT。
-    # Evidence | limitation | 没有 RPC 暴露 revocation_data，"惩罚而不是普通逐笔结算" 由链上
-    # witness 形状、outpoint 消费关系与空的 TLC/解锁列表证明，不读 store、不看日志；store
-    # 回滚刻意只回退一格（见模块 docstring）。
-    # Evidence | limitation | 撤销 witness 形状与承诺版本无关（见模块 docstring），Legacy 与 V1
-    # 共用同一 121 字节常量；本方法单独断言 Legacy 的 57 字节 args。
-    # Evidence | historical | 旧运行记录 report/h32v2-runs/revoked-commitment-11.log
-    # 使用先前二进制与快照；当前显式旧旧开通、单端迁移路径须以本轮运行结果为准。
-    # TEST-EVIDENCE-END: H32V2-11
-    @pytest.mark.skip(reason="暂缓旧库升级：活动 Legacy 通道的监控节点待适配")
     def test_legacy_revoked_commitment_is_punished_by_head_watchtower(self):
-        # --- 1. 确认快照已部署当前合约 ---
+        """
+        1. 确认链上 commitment-lock 与快照部署产物一致，两个 v0.10.1 节点建立 V2（58 字节）通道。
+        2. 付款撤销 v0.10.1 对端的前一格承诺，留存回滚前 store 备份。
+        3. 仅停惩罚方，备份后经预检原地升级至 CURRENT_DEV，核对原通道 ID/outpoint 保留且对端未重启。
+        4. 回滚 v0.10.1 对端 store 并强关广播已撤销的 58 字节承诺，验证 CURRENT_DEV 内置监控惩罚及精确链费方程。
+        5. 核对惩罚方通道最终 Closed 且无 WAITING_ONCHAIN_SETTLEMENT。
+        """
+        # 1. 拓扑：punisher(v0.10.1) ↔ victim(v0.10.1)，公开 V2（58 字节全哈希布局）。
         self._assert_snapshot_commitment_lock()
 
-        # --- 2. 两个旧节点开 Legacy（57 字节）通道，避免 head 拒绝新建 Legacy ---
-        self.select_peers(self.fiber1, self.fiber2, "legacy")
+        for peer in self.fibers:
+            info = peer.get_client().node_info()
+            assert any("CHANNEL_V2" in f for f in info["features"]), info
+
+        self.select_peers(self.fiber1, self.fiber2, "v1")
         self.open_ready()
         ready = [self.channel(f) for f in self.fibers]
         assert all(c["state"]["state_name"] == "ChannelReady" for c in ready), ready
         victim, punisher = self.fiber2, self.fiber1
 
-        # --- 3. 付款撤销 victim 的前一格承诺 ---
+        # 2. 付款撤销 victim 的前一格承诺并留存旧 store。
         one_state_ago, payment_hash = self._revoke_previous_commitment(victim, punisher)
-
-        # --- 4. 确认链上合约未变，两端节点未重启 ---
         self._assert_snapshot_commitment_lock()
         self.assert_nodes_running()
 
-        # --- 5. 原地迁移惩罚方旧库；同一通道由 head 的 watchtower 接管 ---
+        # 3. 停机备份并原地迁移惩罚方至 CURRENT_DEV；同一通道由 CURRENT_DEV 内置监控接管。
         old_processes = self.processes
         self.processes = None  # 只允许惩罚方在此处升级重启
         punisher.stop()
-        punisher.fiber_config_enum = FiberConfigPath.CURRENT_DEV
-        start_with_confirm(punisher, confirm="y", timeout=90)
+        with tempfile.TemporaryDirectory(prefix="h32v2-11-punisher-backup-") as backup:
+            back_up_stopped_fibers((punisher,), backup)
+            mig_log = migrate_stopped_store(punisher, FiberConfigPath.CURRENT_DEV)
+        assert b"20260925120000" in mig_log, mig_log[-3000:]
+        assert b"Migration complete" in mig_log, mig_log[-3000:]
         self._wait_channel_loaded(punisher)
         upgraded = self.channel(punisher)
         assert upgraded["channel_id"] == ready[0]["channel_id"]
         assert upgraded["channel_outpoint"] == ready[0]["channel_outpoint"]
         self.processes = self.node_processes()
         assert self.processes[0] == old_processes[0]  # CKB 没重启
-        assert self.processes[1] != old_processes[1]  # 惩罚方切到 head
-        assert self.processes[2] == old_processes[2]  # 旧对端没重启
+        assert self.processes[1] != old_processes[1]  # 惩罚方切到 CURRENT_DEV
+        assert self.processes[2] == old_processes[2]  # v0.10.1 对端没重启
 
-        # --- 6. 回滚旧对端 store 并强关，让 head 的 watchtower 惩罚 Legacy 承诺 ---
+        # 4. 回滚 v0.10.1 对端 store 并强关，验证 CURRENT_DEV 内置 watchtower 惩罚 58 字节承诺。
         wallet_before = self.wallet_balances()
         self.processes = None  # 允许 victim 唯一一次 store 回滚重启
         self._restore_store_and_force_close(victim, punisher, one_state_ago)
         self.processes = self.node_processes()  # 立刻重建基线，之后不允许再重启
 
         revoked, retribution = self._assert_revoked_commitment_is_punished(
-            victim, punisher, LEGACY_ARGS_LENGTH, wallet_before
+            victim, punisher, V1_ARGS_LENGTH, wallet_before
         )
-        # Legacy 布局没有 feature 字节：57 字节 args 已在 helper 里断言（V1 才会多出 0x01）。
-        assert len(self._lock_args(revoked)) == LEGACY_ARGS_LENGTH
+        revoked_args = self._lock_args(revoked)
+        assert len(revoked_args) == V1_ARGS_LENGTH and revoked_args[-1] == 0x01
 
-        # --- 7. 惩罚方通道收尾 Closed，不带 WAITING_ONCHAIN_SETTLEMENT ---
+        # 5. 惩罚方通道收尾 Closed，不带 WAITING_ONCHAIN_SETTLEMENT。
         closed = self._wait_closed(punisher)
         assert closed["state"]["state_name"] == "Closed", closed
         assert SETTLEMENT_FLAG not in str(
@@ -538,7 +543,7 @@ class TestFullHashRevokedLegacyByOldPeer(
         ), closed
         self.assert_nodes_running()
         print(
-            "H32V2-11 Legacy: 付款",
+            "H32V2-11 v0.10.1->CURRENT_DEV: 付款",
             payment_hash,
             "被撤销承诺",
             revoked["hash"],

@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import time
@@ -104,6 +105,12 @@ def assert_upstream_payment(
     return rows, payment
 
 
+def back_up_stopped_fibers(peers, destination):
+    """运维备份：调用方先停所有节点，再完整复制各自的数据目录。"""
+    for peer in peers:
+        shutil.copytree(peer.tmp_path, Path(destination) / str(peer.rpc_port))
+
+
 def consistent_backup(peer):
     """通过 backup RPC 取得这一次的一致快照，不使用上一次留下的备份。"""
     backups = Path(peer.tmp_path) / "fiber/backups"
@@ -189,3 +196,52 @@ def start_with_confirm(
         f"Port {fiber.rpc_port} did not become open within {timeout}s.\n"
         f"--- node.log tail ---\n{log_path.read_text(errors="replace")[-4000:]}"
     )
+
+
+def assert_rejects_old_database(peer, *, stored, minimum):
+    """在同一停机目录上预检、正常启动；两次都须报该库年代，且启动未到达 RPC。"""
+    binary = Path(get_project_root()) / peer.fiber_config_enum.fiber_bin_path
+    cmd = [binary, "-c", peer.fiber_config_path, "-d", peer.tmp_path]
+    preflight = subprocess.run(
+        [*cmd, "--check-validate"],
+        input="y\n",
+        text=True,
+        capture_output=True,
+        env={**os.environ, "FIBER_SECRET_KEY_PASSWORD": "password0", **peer.extra_env},
+        timeout=90,
+    )
+    assert preflight.returncode != 0, "过旧数据库意外通过预检"
+    preflight_output = preflight.stdout + preflight.stderr
+
+    # 只读这次启动新写的日志，不让上一次失败的诊断替本次通过。
+    with (Path(peer.tmp_path) / "node.log").open("rb") as log:
+        log.seek(0, os.SEEK_END)
+        try:
+            start_with_confirm(peer, fnn_log_level="info", timeout=90)
+        except FiberExitedBeforeRpc as error:
+            assert error.returncode != 0
+            start_exit = error.returncode
+        else:
+            raise AssertionError(f"过旧数据库意外启动了 RPC: {peer.rpc_port}")
+        startup_output = log.read().decode(errors="replace")
+    for stage, code, diagnostic, output in (
+        (
+            "preflight",
+            preflight.returncode,
+            "unsupported database version",
+            preflight_output,
+        ),
+        ("startup", start_exit, "too old", startup_output),
+    ):
+        reason = next(
+            (
+                line
+                for line in output.splitlines()
+                if diagnostic in line.lower() and stored in line and minimum in line
+            ),
+            None,
+        )
+        assert reason is not None, (stage, code, output[-3000:])
+        print(
+            f"{binary.parent.name} {stage} port={peer.rpc_port} exit={code}: {reason}"
+        )

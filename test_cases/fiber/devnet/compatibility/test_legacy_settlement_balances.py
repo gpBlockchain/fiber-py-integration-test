@@ -1,34 +1,51 @@
-"""PR #1728：真实 Legacy 通道升级后，成功付款与强关到账保持一致。"""
+"""PR #1728：v0.10.1 V2 通道升级至 CURRENT_DEV 后，并发兑现/取消与强关链上到账一致。"""
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import secrets
 import shutil
 import socket
 import subprocess
 import time
 
-import pytest
+from parameterized import parameterized
 
 from framework.basic_fiber import FiberTest, COMMIT_LOCK_CODE_HASH
-from framework.config import DEFAULT_MIN_LEDGER_DEPOSIT_CKB
+from framework.config import DEFAULT_MIN_DEPOSIT_CKB
+from framework.helper.channel_settlement import commitment_hash_without_deps
+from framework.helper.channel_upgrade import (
+    channel_state,
+    migrate_stopped_store,
+    mine_until,
+    pool_spend,
+    tx_status,
+)
+from framework.helper.fiber_ops import (
+    back_up_stopped_fibers,
+    wait_for_result,
+)
 from framework.helper.settlement_witness import SettlementWitness
 from framework.test_fiber import FiberConfigPath
 from framework.util import ckb_hash, get_project_root
 from test_cases.fiber.devnet.compatibility.contract_upgrade_support import (
     ContractUpgradeSupport,
-    commitment_hash_without_deps,
 )
-from test_cases.fiber.devnet.migration._helpers import start_with_confirm
 
 ROOT = Path(get_project_root())
 CKB = 100_000_000
+HOLD_FINAL_EXPIRY_DELTA = 43_200_000
+
+
+def asset_test_name(method, _index, param):
+    """保留原有的四个 pytest node ID，仍可单跑任意资产/结果。"""
+    return f"{method.__name__}_{param.args[0]}_after_upgrade"
 
 
 class TestLegacySettlementBalances(FiberTest):
-    fiber_version = FiberConfigPath.V091_DEV
+    fiber_version = FiberConfigPath.V0101_DEV
     tmp_path_name = "tmp-pr1728"
     ckb_rpc_port, ckb_p2p_port = 27214, 27215
     fiber1_rpc_port, fiber1_p2p_port = 27228, 27227
@@ -56,8 +73,6 @@ class TestLegacySettlementBalances(FiberTest):
                 [ROOT / version.fiber_bin_path, "--version"], text=True
             ).strip()
             print(f"binary: {version.fiber_bin_path}: {output}")
-            if version == cls.fiber_version:
-                assert "9a561b3" in output, output
         super().setup_class()
 
     def setup_method(self, method):
@@ -79,82 +94,186 @@ class TestLegacySettlementBalances(FiberTest):
         shutil.rmtree(ROOT / cls.tmp_path_name, ignore_errors=True)
 
     # TEST-MAP: PR1728-01
-    @pytest.mark.skip(reason="暂缓旧库升级：原 CI 的 v0.9.1 余额用例直升 develop 被拒")
-    def test_fulfilled_legacy_ckb_after_upgrade(self):
+    @parameterized.expand(["ckb", "udt"], name_func=asset_test_name)
+    def test_fulfilled_legacy(self, asset):
         """
-        1. 两个真实旧节点建立 CKB 通道并双向付款。
-        2. 停机备份并升级双方，核对原通道身份与余额。
-        3. 三轮并发结算持单及反向付款，核对终态、原像和独立余额账本。
-        4. 探针付款后由 A 强关，核对链上逐方到账、手续费及最终关闭。
+        1. 两个 v0.10.1 节点建立公开 CKB / UDT V2 通道，双向付款并记下实际资金。
+        2. 双方停机备份，由 CURRENT_DEV 预检并原地迁移同一通道和签名历史。
+        3. CURRENT_DEV 上三轮并发兑现四笔持单并穿插反向付款，核对发票 Paid、付款 Success、原像正确与账本一致，再发探针。
+        4. A 强关，核对 58 字节 V2 原承诺上链并逐方按账本与实际链费完成链上兑付。
         """
-        # 1. 旧节点开通并使用真实 CKB 通道。
-        self._open_used_legacy_channel(udt=False)
-        # 2. 通过正常 CLI 迁移恢复原通道。
-        self._upgrade_original_channel()
-        # 3. 成功付款必须逐笔符合预定结果，不能按实际失败缩小账本。
-        self._fulfill_batches()
-        # 4. 以真实链上消费和钱包净增核对资金。
-        self._force_close_and_check_funds()
+        # 1. 拓扑：sender(v0.10.1) → receiver(v0.10.1)，公开 V2 直连，sender 出资 500 CKB 或等量 xUDT。
+        sender, receiver = self.fibers
+        for peer in (sender, receiver):
+            info = peer.get_client().node_info()
+            assert any("CHANNEL_V2" in f for f in info["features"]), info
+        self.udt = (
+            self.get_account_udt_script(sender.account_private)
+            if asset == "udt"
+            else None
+        )
+        sender.get_client().open_channel(
+            {
+                "pubkey": receiver.get_pubkey(),
+                "public": True,
+                "funding_amount": hex(
+                    500 * CKB + (0 if self.udt else DEFAULT_MIN_DEPOSIT_CKB)
+                ),
+                "funding_udt_type_script": self.udt,
+            }
+        )
+        self.channel_id = self.wait_for_new_channel_state(
+            sender.get_client(),
+            receiver.get_pubkey(),
+            "ChannelReady",
+            set(),
+            timeout=120,
+        )
+        self._record_channel_funding()
+        self._assert_success([self._invoice_payment(0, 100 * CKB)])
+        self._assert_success([self._invoice_payment(1, CKB)])
 
-    # TEST-MAP: PR1728-01
-    @pytest.mark.skip(reason="暂缓旧库升级：原 CI 的 v0.9.1 余额用例直升 develop 被拒")
-    def test_fulfilled_legacy_udt_after_upgrade(self):
-        """
-        1. 两个真实旧节点建立 UDT 通道并双向付款。
-        2. 停机备份并升级双方，核对原通道身份与余额。
-        3. 三轮并发结算持单及反向付款，核对终态、原像和独立余额账本。
-        4. 探针付款后由 A 强关，分别核对代币、CKB 预留及最终关闭。
-        """
-        # 1. 使用真实发行的 UDT，金额不混入 CKB 预留。
-        self._open_used_legacy_channel(udt=True)
-        # 2. 通过正常 CLI 迁移恢复原通道。
+        # 2. CURRENT_DEV 从双方原目录预检并原地迁移，核对身份、出资和最新承诺；原通道再付一笔探针。
         self._upgrade_original_channel()
-        # 3. 与 CKB 变体共用付款步骤和精确余额断言。
-        self._fulfill_batches()
-        # 4. UDT 数量与 CKB 手续费分别核算。
-        self._force_close_and_check_funds()
+        self._assert_success([self._invoice_payment(0, CKB)])
+
+        # 3. CURRENT_DEV 上三轮并发兑现与反向付款；探针也计入独立账本。
+        for round_index in range(3):
+            started = time.monotonic()
+            held = self._send_four_held_payments(round_index)
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                settles = [
+                    pool.submit(
+                        self.fiber2.get_client().settle_invoice,
+                        {"payment_hash": p[2], "payment_preimage": p[3]},
+                    )
+                    for p in held
+                ]
+                reverse = [
+                    pool.submit(self._invoice_payment, 1, CKB + i + 1) for i in range(2)
+                ]
+                for future in settles:
+                    future.result(timeout=10)
+                normal = [future.result(timeout=10) for future in reverse]
+            assert time.monotonic() - started < 30, "持单操作超出 30 秒窗口"
+            self._assert_success(held + normal)
+            print("round:", round_index + 1, "expected balances:", self.expected)
+        self._assert_success([self._invoice_payment(0, CKB + 17)])
+
+        # 4. 所有付款均已终结；A 强关，验证 58 字节 V2 原承诺上链并逐方完成链上兑付。
+        channels = self._assert_balances()
+        signed = channels[0]["latest_commitment_transaction_hash"]
+        wallets = self._wallets()
+        self.node.stop_miner()
+        try:
+            sender.get_client().shutdown_channel(
+                {"channel_id": self.channel_id, "force": True}
+            )
+            commitment = self._confirm_original_commitment(signed)
+        finally:
+            self.node.start_miner()
+        self._assert_payouts(commitment, wallets)
 
     # TEST-MAP: PR1728-02
-    @pytest.mark.skip(reason="暂缓旧库升级：原 CI 的 v0.9.1 余额用例直升 develop 被拒")
-    def test_cancelled_legacy_ckb_after_upgrade(self):
+    @parameterized.expand(["ckb", "udt"], name_func=asset_test_name)
+    def test_cancelled_legacy(self, asset):
         """
-        1. 两个真实旧节点建立 CKB 通道并双向付款。
-        2. 停机备份并升级双方，核对原通道身份与余额。
-        3. 三轮并发取消已接收持单，同时反向付款，核对失败终态和精确退款。
-        4. 探针付款后由 A 强关，核对链上逐方到账、手续费及最终关闭。
+        1. 两个 v0.10.1 节点建立公开 CKB / UDT V2 通道，双向付款并记下实际资金。
+        2. 双方停机备份，由 CURRENT_DEV 预检并原地迁移同一通道和签名历史。
+        3. CURRENT_DEV 上三轮并发取消四笔持单并穿插反向付款，核对 Cancelled/Failed/无原像与退款归发方，再发探针。
+        4. A 强关，核对 58 字节 V2 原承诺上链并逐方按账本与实际链费完成链上兑付。
         """
-        # 1. 旧节点开通并使用真实 CKB 通道。
-        self._open_used_legacy_channel(udt=False)
+        # 1. 拓扑：sender(v0.10.1) → receiver(v0.10.1)，公开 V2 直连，sender 出资 500 CKB 或等量 xUDT。
+        sender, receiver = self.fibers
+        for peer in (sender, receiver):
+            info = peer.get_client().node_info()
+            assert any("CHANNEL_V2" in f for f in info["features"]), info
+        self.udt = (
+            self.get_account_udt_script(sender.account_private)
+            if asset == "udt"
+            else None
+        )
+        sender.get_client().open_channel(
+            {
+                "pubkey": receiver.get_pubkey(),
+                "public": True,
+                "funding_amount": hex(
+                    500 * CKB + (0 if self.udt else DEFAULT_MIN_DEPOSIT_CKB)
+                ),
+                "funding_udt_type_script": self.udt,
+            }
+        )
+        self.channel_id = self.wait_for_new_channel_state(
+            sender.get_client(),
+            receiver.get_pubkey(),
+            "ChannelReady",
+            set(),
+            timeout=120,
+        )
+        self._record_channel_funding()
+        self._assert_success([self._invoice_payment(0, 100 * CKB)])
+        self._assert_success([self._invoice_payment(1, CKB)])
 
-        # 2. 通过正常 CLI 迁移恢复原通道。
+        # 2. CURRENT_DEV 从双方原目录预检并原地迁移，核对身份、出资和最新承诺；原通道再付一笔探针。
         self._upgrade_original_channel()
+        self._assert_success([self._invoice_payment(0, CKB)])
 
-        # 3. 原像保留在测试端，取消金额不计入成功付款账本。
-        self._cancel_batches()
+        # 3. CURRENT_DEV 上三轮并发取消与反向付款；探针也计入独立账本。
+        for round_index in range(3):
+            started = time.monotonic()
+            held = self._send_four_held_payments(round_index)
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                cancels = [
+                    pool.submit(
+                        self.fiber2.get_client().cancel_invoice,
+                        {"payment_hash": p[2]},
+                    )
+                    for p in held
+                ]
+                reverse = [
+                    pool.submit(self._invoice_payment, 1, CKB + i + 1) for i in range(2)
+                ]
+                for future in cancels:
+                    future.result(timeout=10)
+                normal = [future.result(timeout=10) for future in reverse]
+            assert time.monotonic() - started < 30, "取消操作超出 30 秒窗口"
+            for _, _, payment_hash, _ in held:
+                self.wait_invoice_state(
+                    self.fiber2, payment_hash, "Cancelled", timeout=60
+                )
+                self.wait_payment_state(self.fiber1, payment_hash, "Failed", timeout=60)
+                payment = self.fiber1.get_client().get_payment(
+                    {"payment_hash": payment_hash}
+                )
+                assert payment.get("payment_preimage") is None, payment
+                assert payment["failed_error"] == "InvoiceCancelled", payment
+            # 取消金额对账本贡献为零；只计反向成功付款，余额必须精确恢复。
+            self._assert_success(normal, cancelled={p[2] for p in held})
+            print(
+                "cancel round:",
+                round_index + 1,
+                "cancelled payments:",
+                len(held),
+                "refunded amount:",
+                sum(p[1] for p in held),
+                "expected balances:",
+                self.expected,
+            )
+        self._assert_success([self._invoice_payment(0, CKB + 17)])
 
-        # 4. 退款必须能在链上取回，而非只改变 RPC 余额。
-        self._force_close_and_check_funds()
-
-    # TEST-MAP: PR1728-02
-    @pytest.mark.skip(reason="暂缓旧库升级：原 CI 的 v0.9.1 余额用例直升 develop 被拒")
-    def test_cancelled_legacy_udt_after_upgrade(self):
-        """
-        1. 两个真实旧节点建立 UDT 通道并双向付款。
-        2. 停机备份并升级双方，核对原通道身份与余额。
-        3. 三轮并发取消已接收持单，同时反向付款，核对代币退款及在途余额清零。
-        4. 探针付款后由 A 强关，分别核对代币、CKB 预留及最终关闭。
-        """
-        # 1. 使用真实发行的 UDT，金额不混入 CKB 预留。
-        self._open_used_legacy_channel(udt=True)
-
-        # 2. 通过正常 CLI 迁移恢复原通道。
-        self._upgrade_original_channel()
-
-        # 3. 与 CKB 变体共用取消步骤和精确退款断言。
-        self._cancel_batches()
-
-        # 4. UDT 数量与 CKB 手续费分别核算。
-        self._force_close_and_check_funds()
+        # 4. 所有付款均已终结；A 强关，验证 58 字节 V2 原承诺上链并逐方完成链上兑付。
+        channels = self._assert_balances()
+        signed = channels[0]["latest_commitment_transaction_hash"]
+        wallets = self._wallets()
+        self.node.stop_miner()
+        try:
+            sender.get_client().shutdown_channel(
+                {"channel_id": self.channel_id, "force": True}
+            )
+            commitment = self._confirm_original_commitment(signed)
+        finally:
+            self.node.start_miner()
+        self._assert_payouts(commitment, wallets)
 
     def _channels(self):
         return [
@@ -211,7 +330,7 @@ class TestLegacySettlementBalances(FiberTest):
             "amount": hex(amount),
             "currency": "Fibd",
             "hash_algorithm": "sha256",
-            "final_expiry_delta": hex(9_600_000),
+            "final_expiry_delta": hex(HOLD_FINAL_EXPIRY_DELTA),
             "expiry": "0xe10",
             "payment_hash" if hold else "payment_preimage": (
                 payment_hash if hold else preimage
@@ -221,7 +340,11 @@ class TestLegacySettlementBalances(FiberTest):
             params["udt_type_script"] = self.udt
         invoice = receiver.get_client().new_invoice(params)
         result = sender.get_client().send_payment(
-            {"invoice": invoice["invoice_address"], "max_parts": "0x1"}
+            {
+                "invoice": invoice["invoice_address"],
+                "max_parts": "0x1",
+                "tlc_expiry_limit": hex(172_800_000),
+            }
         )
         assert result["payment_hash"] == payment_hash
         return sender_index, amount, payment_hash, preimage
@@ -237,10 +360,7 @@ class TestLegacySettlementBalances(FiberTest):
             self.expected[1 - sender_index] += amount
         self._assert_balances(cancelled=cancelled)
 
-    def _open_used_legacy_channel(self, udt):
-        self.udt = (
-            self.get_account_udt_script(self.fiber1.account_private) if udt else None
-        )
+    def _record_channel_funding(self):
         self.locks = [self.get_account_script(f.account_private) for f in self.fibers]
         code = ContractUpgradeSupport.contract_code_cell(self)
         self.contract_point = code["out_point"]
@@ -250,25 +370,6 @@ class TestLegacySettlementBalances(FiberTest):
             "data_hash:",
             ckb_hash(code["output_data"]),
         )
-        if udt:
-            # 旧版 UDT 自动接收为零出资，先由 A 出资，再通过真实付款给 B 流动性。
-            self.fiber1.get_client().open_channel(
-                {
-                    "pubkey": self.fiber2.get_pubkey(),
-                    "funding_amount": hex(500 * CKB),
-                    "funding_udt_type_script": self.udt,
-                    "public": True,
-                }
-            )
-            self.channel_id = self.wait_for_new_channel_state(
-                self.fiber1.get_client(),
-                self.fiber2.get_pubkey(),
-                "ChannelReady",
-                set(),
-                timeout=120,
-            )
-        else:
-            self.channel_id = self.open_channel(self.fiber1, self.fiber2, 500 * CKB, 0)
         self._wait(
             "双方旧通道 Ready",
             self._channels,
@@ -276,8 +377,6 @@ class TestLegacySettlementBalances(FiberTest):
             120,
         )
         self.expected = [int(c["local_balance"], 16) for c in self._channels()]
-        self._assert_success([self._invoice_payment(0, 100 * CKB)])
-        self._assert_success([self._invoice_payment(1, CKB)])
         old = self._assert_balances()
         raw_point = bytes.fromhex(old[0]["channel_outpoint"][2:])
         self.funding_point = {
@@ -293,15 +392,14 @@ class TestLegacySettlementBalances(FiberTest):
 
     def _upgrade_original_channel(self):
         before = self._assert_balances()
-        for index, fiber in enumerate(self.fibers):
-            fiber.stop()
-            backup = ROOT / self.tmp_path_name / f"old-store-{index}"
-            if backup.exists():
-                shutil.rmtree(backup)
-            shutil.copytree(Path(fiber.tmp_path) / "fiber/store", backup)
-            fiber.fiber_config_enum = FiberConfigPath.CURRENT_DEV
-        for fiber in self.fibers:
-            start_with_confirm(fiber, confirm="y", timeout=90)
+        for peer in self.fibers:
+            peer.stop()
+        with TemporaryDirectory(prefix="pr1728-before-upgrade-") as backup:
+            back_up_stopped_fibers(self.fibers, backup)
+            for peer in self.fibers:
+                mig_log = migrate_stopped_store(peer, FiberConfigPath.CURRENT_DEV)
+                assert b"20260925120000" in mig_log, mig_log[-3000:]
+                assert b"Migration complete" in mig_log, mig_log[-3000:]
         self.fiber1.connect_peer(self.fiber2)
         self._wait(
             "升级后原通道 Ready",
@@ -319,93 +417,16 @@ class TestLegacySettlementBalances(FiberTest):
                 "latest_commitment_transaction_hash",
             ):
                 assert old[key] == new[key], (key, old[key], new[key])
-        self._assert_success([self._invoice_payment(0, CKB)])
 
-    def _fulfill_batches(self):
-        for round_index in range(3):
-            started = time.monotonic()
-            held = [
-                self._invoice_payment(0, (i + 1) * CKB + round_index + 1, hold=True)
-                for i in range(4)
-            ]
-            for _, _, payment_hash, _ in held:
-                self.wait_invoice_state(
-                    self.fiber2, payment_hash, "Received", timeout=20
-                )
-                self.wait_payment_state(
-                    self.fiber1, payment_hash, "Inflight", timeout=20
-                )
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                settles = [
-                    pool.submit(
-                        self.fiber2.get_client().settle_invoice,
-                        {"payment_hash": p[2], "payment_preimage": p[3]},
-                    )
-                    for p in held
-                ]
-                reverse = [
-                    pool.submit(self._invoice_payment, 1, CKB + i + 1) for i in range(2)
-                ]
-                for future in settles:
-                    future.result(timeout=10)
-                normal = [future.result(timeout=10) for future in reverse]
-            assert time.monotonic() - started < 30, "持单操作超出 30 秒窗口"
-            self._assert_success(held + normal)
-            print("round:", round_index + 1, "expected balances:", self.expected)
-        self._assert_success([self._invoice_payment(0, CKB + 17)])
-
-    def _cancel_batches(self):
-        for round_index in range(3):
-            started = time.monotonic()
-            held = [
-                self._invoice_payment(0, (i + 1) * CKB + round_index + 1, hold=True)
-                for i in range(4)
-            ]
-            for _, _, payment_hash, _ in held:
-                self.wait_invoice_state(
-                    self.fiber2, payment_hash, "Received", timeout=20
-                )
-                self.wait_payment_state(
-                    self.fiber1, payment_hash, "Inflight", timeout=20
-                )
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                cancels = [
-                    pool.submit(
-                        self.fiber2.get_client().cancel_invoice,
-                        {"payment_hash": p[2]},
-                    )
-                    for p in held
-                ]
-                reverse = [
-                    pool.submit(self._invoice_payment, 1, CKB + i + 1) for i in range(2)
-                ]
-                for future in cancels:
-                    future.result(timeout=10)
-                normal = [future.result(timeout=10) for future in reverse]
-            assert time.monotonic() - started < 30, "取消操作超出 30 秒窗口"
-            for _, _, payment_hash, _ in held:
-                self.wait_invoice_state(
-                    self.fiber2, payment_hash, "Cancelled", timeout=60
-                )
-                self.wait_payment_state(self.fiber1, payment_hash, "Failed", timeout=60)
-                payment = self.fiber1.get_client().get_payment(
-                    {"payment_hash": payment_hash}
-                )
-                assert payment.get("payment_preimage") is None, payment
-                assert payment["failed_error"] == "InvoiceCancelled", payment
-            # 取消金额对账本贡献为零；只计反向成功付款，余额必须精确恢复。
-            self._assert_success(normal, cancelled={p[2] for p in held})
-            print(
-                "cancel round:",
-                round_index + 1,
-                "cancelled payments:",
-                len(held),
-                "refunded amount:",
-                sum(p[1] for p in held),
-                "expected balances:",
-                self.expected,
-            )
-        self._assert_success([self._invoice_payment(0, CKB + 17)])
+    def _send_four_held_payments(self, round_index):
+        held = [
+            self._invoice_payment(0, (i + 1) * CKB + round_index + 1, hold=True)
+            for i in range(4)
+        ]
+        for _, _, payment_hash, _ in held:
+            self.wait_invoice_state(self.fiber2, payment_hash, "Received", timeout=20)
+            self.wait_payment_state(self.fiber1, payment_hash, "Inflight", timeout=20)
+        return held
 
     def _wallets(self):
         capacities = [
@@ -452,26 +473,39 @@ class TestLegacySettlementBalances(FiberTest):
         }
         return tx
 
-    def _force_close_and_check_funds(self):
-        channels = self._assert_balances()
-        wallets_before, tokens_before = self._wallets()
-        self.fiber1.get_client().shutdown_channel(
-            {"channel_id": self.channel_id, "force": True}
+    def _confirm_original_commitment(self, signed):
+        tx_hash = wait_for_result(
+            "原 funding 强关进池", lambda: pool_spend(self.ckb, self.funding_point), 120
+        )
+        mine_until(
+            self.ckb,
+            "原承诺已上链",
+            lambda: tx_status(self.ckb, tx_hash) == "committed",
+        )
+        for _ in range(4):  # 只补确认块；不推进到相对锁成熟。
+            self.ckb.generate_block()
+        channel_state(
+            self.fiber1,
+            self.channel_id,
+            "Closed",
+            required=("UNCOOPERATIVE_LOCAL", "WAITING_ONCHAIN_SETTLEMENT"),
         )
         commitment = self._spend(self.funding)
-        packed = self.ckb.get_transaction(commitment["hash"], "0x0")["transaction"]
-        assert (
-            commitment_hash_without_deps(packed)
-            == channels[0]["latest_commitment_transaction_hash"]
-        )
-        assert len(bytes.fromhex(commitment["outputs"][0]["lock"]["args"][2:])) == 57
+        assert commitment["hash"] == tx_hash
+        packed = self.ckb.get_transaction(tx_hash, "0x0")["transaction"]
+        assert signed and commitment_hash_without_deps(packed) == signed
+        lock_args = bytes.fromhex(commitment["outputs"][0]["lock"]["args"][2:])
+        assert len(lock_args) == 58 and lock_args[-1] == 0x01, lock_args.hex()
+        assert self.ckb.get_live_cell("0x0", tx_hash)["status"] == "live"
+        return commitment
+
+    def _assert_payouts(self, commitment, wallets):
+        wallets_before, tokens_before = wallets
         commitment_fee = self.get_tx_message(commitment["hash"])["fee"]
         assert 0 < commitment_fee < 10_000
         funding_capacity = int(self.funding["outputs"][0]["capacity"], 16)
         expected_capacity = [0, 0]
-        principals = [
-            amount + DEFAULT_MIN_LEDGER_DEPOSIT_CKB for amount in self.expected
-        ]
+        principals = [amount + DEFAULT_MIN_DEPOSIT_CKB for amount in self.expected]
         if not self.udt:
             assert sum(principals) == funding_capacity
         seen = set()
@@ -482,9 +516,7 @@ class TestLegacySettlementBalances(FiberTest):
             assert {"out_point": self.contract_point, "dep_type": "code"} in settled[
                 "cell_deps"
             ]
-            witness = SettlementWitness.from_hex(
-                settled["witnesses"][0], version="legacy"
-            )
+            witness = SettlementWitness.from_hex(settled["witnesses"][0], version="v1")
             assert not witness.tlcs and len(witness.unlocks) == 1
             owner = {0xFE: 0, 0xFF: 1}[witness.unlocks[0].unlock_type]
             assert owner not in seen
@@ -512,12 +544,12 @@ class TestLegacySettlementBalances(FiberTest):
             ]
             assert len(locked) == 1 - step
             if self.udt:
-                # 占用容量按链上脚本字节数独立计算，首笔释放多余预留，末笔释放剩余容量。
+                # V2 58 字节锁参数占用容量按链上脚本字节数独立计算。
                 occupied = (
                     8
                     + 32
                     + 1
-                    + 57
+                    + 58
                     + 32
                     + 1
                     + len(bytes.fromhex(self.udt["args"][2:]))

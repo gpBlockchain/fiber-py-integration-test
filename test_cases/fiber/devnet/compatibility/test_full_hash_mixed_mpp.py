@@ -55,6 +55,12 @@ import time
 import pytest
 
 from framework.attack_fnn import LEGACY_COUNTERPARTY_ENV, requires_attack_fnn
+from framework.basic_fiber import COMMIT_LOCK_CODE_HASH
+from framework.config import DEFAULT_MIN_DEPOSIT_CKB
+from framework.helper.channel_settlement import (
+    ChannelSettlement,
+    unpack_channel_outpoint,
+)
 from framework.helper.settlement_witness import (
     SettlementWitness,
     assert_commitment_args,
@@ -74,6 +80,7 @@ from test_cases.fiber.devnet.compatibility.contract_upgrade_support import (
 
 WATCHTOWER_INTERVAL = 2
 FINAL_EXPIRY_DELTA = 86_400_000
+EXPIRY_MARGIN_MS = 4 * 3600 * 1000 * 2 // 3 + 60_000
 # H32V2-28/29: one direct V1 channel that is too small for the whole invoice plus
 # one Legacy 2-hop branch, so the router must split over exactly those channels.
 MPP_AMOUNT = 1500 * CKB
@@ -116,63 +123,64 @@ class _MixedVersionMppSupport(FullHashChannelSupport):
         return fiber
 
     def _open_mixed_topology(self, payer, payee, legacy_bridge):
-        """Preserve old-old Legacy hops across an in-place node upgrade.
+        """建立 CURRENT_DEV --V2--> v0.10.1 --Legacy--> v0.10.1 混合拓扑。
 
-        New nodes reject new channels to feature-less peers. Build the Legacy
-        branch while all three nodes run the fixed v0.9.1 binary, upgrade the
-        same stores to CURRENT_DEV, then open the direct V1 channel. The IDs and
-        funding outpoints must survive the upgrade unchanged.
+        legacy_bridge 与 payee 先在 v0.9.1 上建立唯一的 Legacy 边，再原地升级到正式
+        v0.10.1（同时支持 V2 与存量 Legacy）；CURRENT_DEV 付款方 payer 本身不持有任何
+        Legacy 通道，仅与两个 v0.10.1 节点新开两条 V2 边。
         """
+        assert payer.fiber_config_enum is FiberConfigPath.CURRENT_DEV
         assert all(
             fiber.fiber_config_enum is FiberConfigPath.V091_DEV
-            for fiber in (payer, payee, legacy_bridge)
-        )
-        payer_bridge_id = self.open_channel(
-            payer, legacy_bridge, MPP_BRIDGE_CAPACITY, 0
+            for fiber in (payee, legacy_bridge)
         )
         bridge_payee_id = self.open_channel(
             legacy_bridge, payee, MPP_BRIDGE_CAPACITY, 0
         )
-        legacy_channels = (
-            (payer, legacy_bridge, payer_bridge_id),
-            (legacy_bridge, payee, bridge_payee_id),
-        )
-        old_outpoints = {
-            channel_id: self._channel(sender, channel_id)["channel_outpoint"]
-            for sender, _, channel_id in legacy_channels
-        }
-        assert all(old_outpoints.values()), old_outpoints
+        old_outpoint = self._channel(legacy_bridge, bridge_payee_id)["channel_outpoint"]
+        assert old_outpoint, bridge_payee_id
 
-        for fiber in (payer, payee, legacy_bridge):
+        for fiber in (legacy_bridge, payee):
             fiber.stop()
-        for fiber in (payer, payee, legacy_bridge):
-            fiber.fiber_config_enum = FiberConfigPath.CURRENT_DEV
+        for fiber in (legacy_bridge, payee):
+            fiber.fiber_config_enum = FiberConfigPath.V0101_DEV
             start_with_confirm(fiber, timeout=90)
-        for sender, receiver, _ in legacy_channels:
-            sender.connect_peer(receiver)
-        for sender, receiver, channel_id in legacy_channels:
-            for fiber, peer in ((sender, receiver), (receiver, sender)):
-                self.wait_for_channel_state(
-                    fiber.get_client(),
-                    peer.get_pubkey(),
-                    "ChannelReady",
-                    channel_id=channel_id,
-                    timeout=180,
-                )
-                assert (
-                    self._channel(fiber, channel_id)["channel_outpoint"]
-                    == old_outpoints[channel_id]
-                ), f"Legacy channel {channel_id} changed on {fiber.tmp_path}"
+            info = fiber.get_client().node_info()
+            assert info["version"] == "0.10.1", info
+            assert any("CHANNEL_V2" in f for f in info["features"]), info
+        legacy_bridge.connect_peer(payee)
+        for fiber, peer in ((legacy_bridge, payee), (payee, legacy_bridge)):
+            self.wait_for_channel_state(
+                fiber.get_client(),
+                peer.get_pubkey(),
+                "ChannelReady",
+                channel_id=bridge_payee_id,
+                timeout=180,
+            )
+            assert (
+                self._channel(fiber, bridge_payee_id)["channel_outpoint"]
+                == old_outpoint
+            ), f"Legacy channel {bridge_payee_id} changed on {fiber.tmp_path}"
 
         direct_id = self.open_channel(payer, payee, MPP_DIRECT_CAPACITY, 0)
+        payer_bridge_id = self.open_channel(
+            payer, legacy_bridge, MPP_BRIDGE_CAPACITY, 0
+        )
         outpoints = [
             self._channel(payer, direct_id)["channel_outpoint"],
-            old_outpoints[payer_bridge_id],
-            old_outpoints[bridge_payee_id],
+            self._channel(payer, payer_bridge_id)["channel_outpoint"],
+            old_outpoint,
         ]
         for fiber in (payer, payee, legacy_bridge):
             self._wait_graph_outpoints(fiber, outpoints)
         return direct_id, payer_bridge_id, bridge_payee_id
+
+    @staticmethod
+    def _assert_expiry_margin(tlcs):
+        now_ms = int(time.time() * 1000)
+        for tlc in tlcs:
+            remaining_safe_ms = int(tlc["expiry"], 16) - now_ms - EXPIRY_MARGIN_MS
+            assert remaining_safe_ms >= 600_000, (tlc, remaining_safe_ms)
 
     def _wait_graph_outpoints(self, fiber, outpoints, timeout=180):
         wanted = {outpoint for outpoint in outpoints if outpoint}
@@ -432,7 +440,7 @@ class _MixedVersionMppSupport(FullHashChannelSupport):
                 "payment_hash": payment_hash,
                 "hash_algorithm": algorithm,
                 "expiry": "0xe10",
-                "final_cltv": "0x28",
+                "final_expiry_delta": hex(FINAL_EXPIRY_DELTA),
                 "allow_mpp": True,
             }
         )
@@ -451,9 +459,9 @@ class _MixedVersionMppSupport(FullHashChannelSupport):
 
 
 class _MixedVersionMppCase(_MixedVersionMppSupport):
-    """Old-node setup shared by the two independent MPP case classes."""
+    """Shared setup: CURRENT_DEV payer + v0.9.1->v0.10.1 bridge & payee."""
 
-    fiber_version = FiberConfigPath.V091_DEV
+    fiber_version = FiberConfigPath.CURRENT_DEV
 
     ckb_rpc_port, ckb_p2p_port = 25814, 25815
     fiber1_rpc_port, fiber1_p2p_port = 25828, 25827
@@ -483,8 +491,6 @@ class _MixedVersionMppCase(_MixedVersionMppSupport):
         ):
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", port))
-        # The Legacy layout is fixed by the PR-base binary; the mixed-version
-        # cases are only meaningful against that exact build.
         assert "9a561b3" in subprocess.check_output(
             [ROOT / FiberConfigPath.V091_DEV.fiber_bin_path, "--version"], text=True
         )
@@ -492,58 +498,35 @@ class _MixedVersionMppCase(_MixedVersionMppSupport):
         cls.ckb = cls.node.getClient()
 
     def setUp(self):
-        # generate_account/start_new_fiber are instance methods: the Legacy bridge
-        # is started lazily here, once per class.
         self._start_extra("legacy_bridge", FiberConfigPath.V091_DEV)
+        self._start_extra("legacy_payee", FiberConfigPath.V091_DEV)
 
 
 class TestMixedVersionMpp(_MixedVersionMppCase):
-    """H32V2-28: both versions are live on the same upgraded nodes."""
-
-    # ------------------------------------------------------------------ H32V2-28
+    """H32V2-28: CURRENT_DEV payer routes MPP across V2 and v0.10.1-hosted Legacy."""
 
     # TEST-MAP: H32V2-28
-    # H32V2-28 评审行（reviews/full-payment-hash-settlement-v2.md）：
-    #   场景：MPP 发票的分片分别经 V1 与 Legacy 通道完成链下付款（同收款方、两种版本通道并存）。
-    #   预期：收齐全部分片后收款端才公开原像，付款 Success 且原像正确；两条通道余额各按所属分片
-    #         金额变动，不出现提前兑现或分片丢失。
-    #   防止：混合版本破坏 MPP 聚合或提前公开原像。
-    # 拓扑（payee 同时是两条路径的收款方）：
-    #   payer(head) --V1--> payee(head)                        直连分片
-    #   payer(head) --Legacy--> legacy_bridge(head) --Legacy--> payee     升级前建立的桥接分片
-    #   发票金额 MPP_AMOUNT 大于任一条路径的单通道容量，所以路由必须拆成恰好两片。
-    # 证明点与断言的对应关系：
-    #   证明点 1（混合版本共存）：先建好三条通道且图同步可见；分片路径确实落在 V1 与 Legacy 两种
-    #     通道上，而不是只走其中一版 —— 由分片所在通道集合和结尾的链上布局复核共同证明。
-    #   证明点 2（必须真的拆成两片）：两片都 > 0 且金额之和等于发票金额；只走一条路径（另一片为 0）
-    #     会直接失败，而不是静默通过。
-    #   证明点 3（收齐前不提前兑现）：settle_invoice 之前两片在两条通道上都是 Committed，付款仍
-    #     Inflight、payment_preimage 为空、发票仍是 Received —— 收款端没有提前公开原像。
-    #   证明点 4（聚合完成后成功）：settle_invoice 之后付款 Success 且返回的原像等于测试持有的
-    #     preimage，发票 Paid。
-    #   证明点 5（余额各按所属分片变动、分片不丢）：收款端每条通道 local_balance 的增量恰好等于
-    #     该通道收到的分片金额、且 received_tlc_balance 归零；付款端 offered_tlc_balance 清空；
-    #     直连通道付款端支出等于收款端收入（收款方不付中转费），桥接通道付款端支出 >= 收款端收入
-    #     （桥接费只抬高付款方的出账，不从收款方分片里扣）。
-    #   证明点 6（版本未被破坏、可链上复核）：list_channels 不暴露协商版本，所以收尾时分别强关两条
-    #     通道并按链上承诺 args 复核 —— 直连 58 字节且末位 0x01（V1）、桥接 57 字节（Legacy）。
-    # 未覆盖：xUDT 资产、超过两片、重试、MPP 部分失败/重平衡分支；分片“具体金额”由路由决定，
-    #   不由本测试固定（能固定的是通道归属：每条路径各自小于发票金额且只存在这两条路径）。
-    @pytest.mark.skip(reason="暂缓旧库升级：混合路由的活动 Legacy 通道升级路径待调整")
     def test_mixed_version_mpp_completes_offchain(self):
-        payer, payee = self.fiber1, self.fiber2
+        """
+        1. 建立混合拓扑：P(CURRENT_DEV)--V2-->R(v0.10.1) 与 P(CURRENT_DEV)--V2-->B(v0.10.1)--Legacy-->R(v0.10.1)。
+        2. P 发送显式足量 final_expiry_delta 的两片 MPP 持单，验证收齐两片且结单前不公开原像。
+        3. R 结单后验证 P Success 且原像正确、R Paid，两路逐方余额各按所属分片精确变动一次。
+        4. 收尾分别强关直连与桥接末跳，核对链上承诺分别为 58 字节全哈希与 57 字节 Legacy 布局。
+        """
+        # 1. 拓扑：P(CURRENT_DEV) --V2(600 CKB)--> R(v0.10.1)；P --V2(1000 CKB)--> B(v0.10.1) --Legacy(1000 CKB)--> R。
+        payer = self.fiber1
+        payee = self.__class__.legacy_payee
         bridge = self.__class__.legacy_bridge
-        # 证明点 1：建立“直连 V1 + 两跳 Legacy 桥接”的混合拓扑，并等三条通道都进图再发款。
         direct_id, payer_bridge_id, bridge_payee_id = self._open_mixed_topology(
             payer, payee, bridge
         )
 
+        # 2. 发送 1,500 CKB 两片持单，核对两片均 Committed、到期裕量充足且结单前无原像。
         preimage = self.generate_random_preimage()
         payment_hash = ckb_hash(preimage)
         invoice = self._hold_mpp_invoice(
             payee, payment_hash, MPP_AMOUNT, "ckb_hash", "H32V2-28 mixed-version MPP"
         )
-        # 证明点 5 的基线：记下收款端、付款端及桥节点两侧的余额。
         payee_before = {
             channel_id: int(self._channel(payee, channel_id)["local_balance"], 16)
             for channel_id in (direct_id, bridge_payee_id)
@@ -557,25 +540,20 @@ class TestMixedVersionMpp(_MixedVersionMppCase):
             for channel_id in (payer_bridge_id, bridge_payee_id)
         }
 
-        # max_parts=2 限定最多两片；金额大于单通道容量，所以必须同时用这两条路径。
         payment = payer.get_client().send_payment(
             {
                 "invoice": invoice["invoice_address"],
                 "max_parts": hex(2),
                 "max_fee_rate": hex(10**15),
+                "tlc_expiry_limit": hex(172_800_000),
             }
         )
         assert payment["payment_hash"] == payment_hash, payment
         self.wait_payment_state(payer, payment_hash, "Inflight", timeout=60)
         self.wait_invoice_state(payee, payment_hash, "Received", timeout=120)
-        # 证明点 1/2：分片金额从链下通道状态读取（不假设），两条通道各有一片。
         inbound = self._wait_inbound_parts(
             payee, (direct_id, bridge_payee_id), payment_hash, timeout=240
         )
-        # A router that does not use both versions' channels is a failure of the
-        # scenario, not a pass: no part may be zero and the two parts together are
-        # the invoice amount.
-        # 证明点 2：两片非零、合计等于发票金额 —— 混合版本没有破坏 MPP 聚合，也没有丢片。
         assert len(inbound) == 2, inbound
         assert all(amount > 0 for amount in inbound.values()), inbound
         assert sum(inbound.values()) == MPP_AMOUNT, inbound
@@ -583,12 +561,12 @@ class TestMixedVersionMpp(_MixedVersionMppCase):
             payer, (direct_id, payer_bridge_id), payment_hash, timeout=240
         )
 
-        # Both parts are Committed on both channels and the invoice is only held:
-        # the payee has not revealed anything yet.
-        # 证明点 3：收齐两片后仍停留在 hold 状态，收款端尚未公开原像。
+        committed_tlcs = []
         for channel_id in (direct_id, bridge_payee_id):
             tlcs = self._tlc_in(payee, channel_id, payment_hash)
             assert len(tlcs) == 1 and "Committed" in tlcs[0]["status"].values(), tlcs
+            committed_tlcs.append(tlcs[0])
+        self._assert_expiry_margin(committed_tlcs)
         held = payer.get_client().get_payment({"payment_hash": payment_hash})
         assert held["status"] == "Inflight", held
         assert held["payment_preimage"] is None, held
@@ -597,7 +575,7 @@ class TestMixedVersionMpp(_MixedVersionMppCase):
             == "Received"
         )
 
-        # 证明点 4：只有显式 settle 之后才公开原像并完成付款。
+        # 3. 显式结单后核对 Success/Paid、原像一致以及两路四端精确余额变化。
         payee.get_client().settle_invoice(
             {"payment_hash": payment_hash, "payment_preimage": preimage}
         )
@@ -606,10 +584,6 @@ class TestMixedVersionMpp(_MixedVersionMppCase):
         assert result["payment_preimage"] == preimage, result
         self.wait_invoice_state(payee, payment_hash, "Paid", timeout=360)
 
-        # Each channel moved exactly by the part that landed on it. The payee pays
-        # no forwarding fee; the bridge fee only inflates the payer's outbound
-        # amount on the bridged channel.
-        # 证明点 5：两条通道的余额各按自己那一片变动，没有串片、没有丢片。
         def payee_balances_match():
             return all(
                 int(self._channel(payee, channel_id)["local_balance"], 16)
@@ -632,8 +606,6 @@ class TestMixedVersionMpp(_MixedVersionMppCase):
             "the payer offered-TLC balances to clear",
             timeout=120,
         )
-        # 证明点 5：直连片两端金额相等（收款方不付中转费）；桥接片付款方出账不小于收款方入账
-        # （差额是桥接费，且不得把费用算到收款方头上）。
         assert outbound[direct_id] == inbound[direct_id], (outbound, inbound)
         assert outbound[payer_bridge_id] >= inbound[bridge_payee_id], (
             outbound,
@@ -660,10 +632,7 @@ class TestMixedVersionMpp(_MixedVersionMppCase):
             == inbound[bridge_payee_id]
         ), (bridge_before, inbound)
 
-        # The negotiated versions are unchanged: force-closing each of the two
-        # channels at the end proves V1 for the direct one and Legacy for the
-        # bridged one (list_channels exposes no version).
-        # 证明点 6：协商版本没有被混合场景破坏 —— 用链上承诺布局复核，而不是靠 RPC 自述。
+        # 4. 事后分别强关直连与桥接末跳，核对 58 字节全哈希与 57 字节 Legacy 布局。
         _, direct_commitment = self._force_close_commitment(payer, direct_id)
         self._assert_commitment_layout(direct_commitment, "v1")
         _, bridged_commitment = self._force_close_commitment(bridge, bridge_payee_id)
@@ -671,52 +640,66 @@ class TestMixedVersionMpp(_MixedVersionMppCase):
 
 
 class TestMixedVersionMppSinglePart(_MixedVersionMppCase):
-    """H32V2-29: own old-node state, independent of H32V2-28 close."""
+    """H32V2-29: own mixed topology, independent of H32V2-28 close."""
 
     ckb_rpc_port, ckb_p2p_port = 26414, 26415
     fiber1_rpc_port, fiber1_p2p_port = 26428, 26427
     fiber2_rpc_port, fiber2_p2p_port = 26429, 26430
     extra_fiber_rpc_port, extra_fiber_p2p_port = 26500, 26600
 
-    # ------------------------------------------------------------------ H32V2-29
-
     # TEST-MAP: H32V2-29
-    # H32V2-29 评审行（reviews/full-payment-hash-settlement-v2.md）：
-    #   场景：MPP 分片分别落在 V1 与 Legacy 通道，其中一片已承诺未完成时对端强关该片所在通道
-    #         并按该通道版本链上结算，其余分片仍锁定。
-    #   预期：未收齐全部分片前不公开原像、不标记成功；已结算分片按自身版本核对（V1 全哈希 /
-    #         Legacy 20 字节前缀）；其余分片继续按自身版本等待兑现或超时，付款终态与各分片证据一致。
-    #   防止：用单个分片的链上结算提前完成 MPP 或泄露原像。
-    # 拓扑与 H32V2-28 相同（先以旧节点建立 Legacy 桥，再保留原库升级并新建 V1 直连），
-    # 但收款方（payee）持有原像，因此由它强关、它结算；桥梁节点被临时停掉，
-    # 让 Legacy 那一片无法在链下被兑现。
-    # 证明点与断言的对应关系：
-    #   证明点 1（场景成立）：发票确实拆成两片（V1 直连片 + Legacy 桥接片），两片金额之和等于发票金额。
-    #   证明点 2（任何结算之前）：付款仍 Inflight、payment_preimage 为空、发票仍 Received —— 收款端
-    #     还没有为任何一片公开原像。
-    #   证明点 3（强关的正是 V1 片所在通道且版本未降级）：从真实强关交易的承诺 lock args 复核
-    #     58 字节且末位 0x01；链上确认前付款不得提前改变终态。
-    #   证明点 4（按该片自身版本核对）：结算交易带当前合约 code dep，witness 按 v1 严格解析 ——
-    #     97 字节条目宽度、精确 32 字节 payment_hash、清单恰为该片金额、解锁原像等于真实 preimage。
-    #     也就是说链上结算只兑付这一片，没有把另一片算进来。
-    #   证明点 5（其余分片仍锁定，付款不得被提前标成功）：Legacy 片在付款端与收款端两个方向上
-    #     都仍未终态，付款状态 != Success。
-    #   证明点 6（已结算片自身终态、发票不得被提前写 Paid）：V1 片在付款端终态；因为另一片仍
-    #     锁定且无法兑现，收款端发票不得离开 Received 变成 Paid。
-    #   证明点 7（装置而非契约）：bridge.stop()/finally 恢复只是让 Legacy 片无法链下兑现的测试手段，
-    #     不代表协议要求某个节点必须离线。
-    # 未覆盖/待确认（与既有 TEST-EVIDENCE 一致）：Legacy 片链上结算而 V1 片仍锁定的反向组合
-    #   （强关方必须持有原像，即总是收款方侧）、xUDT 资产、第二片仍 pending 的更复杂情形；
-    #   以及“一片已链上结算、另一片仍锁定时整个 MPP 付款最终应处于什么状态”这一产品问题——
-    #   本方法只断言“未标记 Success 且不公开原像”，不固定会话终态。
-    @pytest.mark.skip(reason="暂缓旧库升级：混合路由的活动 Legacy 通道升级路径待调整")
     def test_mixed_version_mpp_single_part_onsettled_does_not_complete(self):
-        payer, payee = self.fiber1, self.fiber2
+        """
+        1. 建立与 H32V2-28 相同的 CURRENT_DEV + v0.10.1 混合拓扑并锁入两片 MPP 持单，记录通道与链上基线。
+        2. 隔离桥节点 B 后强关直连 V2 通道并由 R 凭原像领取，核对 58/97 字节全哈希消费与原像正确。
+        3. 无条件等待 CURRENT_DEV 付款方识别链上原像进入 Success，同时核对 Legacy 桥接片仍在两端锁定未多付。
+        4. 到期前重启 B 恢复桥接通道，核对第二片按原金额精确到账一次、发票 Paid、直连链上双端到账与桥路余额对账。
+        5. 收尾强关 B–R 原 funding，验证 57 字节 Legacy 布局闭环。
+        """
+        # 1. 拓扑：P(CURRENT_DEV) --V2(600 CKB)--> R(v0.10.1)；P --V2(1000 CKB)--> B(v0.10.1) --Legacy(1000 CKB)--> R。
+        payer = self.fiber1
+        payee = self.__class__.legacy_payee
         bridge = self.__class__.legacy_bridge
-        # 证明点 1：与 H32V2-28 相同的混合版本拓扑（V1 直连 + Legacy 两跳桥接）。
         direct_id, payer_bridge_id, bridge_payee_id = self._open_mixed_topology(
             payer, payee, bridge
         )
+
+        direct_funding = unpack_channel_outpoint(
+            self._channel(payer, direct_id)["channel_outpoint"]
+        )
+        direct_before = [
+            int(self._channel(payer, direct_id)["local_balance"], 16),
+            int(self._channel(payee, direct_id)["local_balance"], 16),
+        ]
+        payer_before_bridge = int(
+            self._channel(payer, payer_bridge_id)["local_balance"], 16
+        )
+        bridge_before_in = int(
+            self._channel(bridge, payer_bridge_id)["local_balance"], 16
+        )
+        bridge_before_out = int(
+            self._channel(bridge, bridge_payee_id)["local_balance"], 16
+        )
+        payee_before_bridge = int(
+            self._channel(payee, bridge_payee_id)["local_balance"], 16
+        )
+        direct_locks = [
+            self.get_account_script(payer.account_private),
+            self.get_account_script(payee.account_private),
+        ]
+        wallets_before = [
+            int(
+                self.ckb.get_cells_capacity(
+                    {
+                        "script": lock,
+                        "script_type": "lock",
+                        "script_search_mode": "exact",
+                    }
+                )["capacity"],
+                16,
+            )
+            for lock in direct_locks
+        ]
 
         preimage = self.generate_random_preimage()
         payment_hash = ckb_hash(preimage)
@@ -732,104 +715,170 @@ class TestMixedVersionMppSinglePart(_MixedVersionMppCase):
                 "invoice": invoice["invoice_address"],
                 "max_parts": hex(2),
                 "max_fee_rate": hex(10**15),
+                "tlc_expiry_limit": hex(172_800_000),
             }
         )
         assert payment["payment_hash"] == payment_hash, payment
         self.wait_payment_state(payer, payment_hash, "Inflight", timeout=60)
         self.wait_invoice_state(payee, payment_hash, "Received", timeout=120)
-        # 证明点 1：分片金额从两条收款通道的链下状态读取，两片合计等于发票金额。
         inbound = self._wait_inbound_parts(
             payee, (direct_id, bridge_payee_id), payment_hash, timeout=240
         )
+        outbound = self._wait_outbound_parts(
+            payer, (direct_id, payer_bridge_id), payment_hash, timeout=240
+        )
         assert len(inbound) == 2 and sum(inbound.values()) == MPP_AMOUNT, inbound
+        assert outbound[direct_id] == inbound[direct_id], (outbound, inbound)
+        assert outbound[payer_bridge_id] >= inbound[bridge_payee_id], (
+            outbound,
+            inbound,
+        )
+        committed_tlcs = [
+            self._tlc_in(payee, direct_id, payment_hash)[0],
+            self._tlc_in(payee, bridge_payee_id, payment_hash)[0],
+        ]
+        self._assert_expiry_margin(committed_tlcs)
+        legacy_expiry = int(committed_tlcs[1]["expiry"], 16)
 
-        # Before anything is settled: the payment is not Success and no preimage
-        # is reported anywhere (the payee only holds the invoice).
-        # 证明点 2：结算前不得公开原像，也不得标记成功。
         held = payer.get_client().get_payment({"payment_hash": payment_hash})
         assert held["status"] == "Inflight", held
         assert held["payment_preimage"] is None, held
 
-        # The counterparty (the payee) force-closes the V1 channel. Only that part
-        # goes on chain; the Legacy part must stay locked.
-        # 证明点 3：强关的是 V1 片所在通道，链上承诺 args 仍是 58 字节 V1。
-        _, commitment = self._force_close_commitment(payee, direct_id)
-        self._assert_commitment_layout(commitment, "v1")
-        part_on_direct = inbound[direct_id]
-        self.ckb.generate_epochs("0x1", wait_time=0)
-        assert (
-            payer.get_client().get_payment({"payment_hash": payment_hash})["status"]
-            == "Inflight"
-        ), "the payment must not resolve before the V1 claim confirms"
-
-        # The bridge is taken offline so the other part cannot be fulfilled
-        # off-chain; the V1 part is settled on chain with the real preimage.
-        # 证明点 7：停掉桥梁是“让另一片无法链下兑现”的装置，不是产品契约。
+        # 2. 隔离桥节点 B，强关直连 V2 边，R 交原像链上领取直连分片并核对 58/97 字节全哈希消费。
         bridge.stop()
+        bridge_restarted = False
         try:
+            _, commitment = self._force_close_commitment(payee, direct_id)
+            self._assert_commitment_layout(commitment, "v1")
+            part_on_direct = inbound[direct_id]
+            self.ckb.generate_epochs("0x1", wait_time=0)
+            pre_settle = payer.get_client().get_payment({"payment_hash": payment_hash})
+            assert (
+                pre_settle["status"] == "Inflight"
+                and pre_settle.get("payment_preimage") is None
+            )
+
             payee.get_client().settle_invoice(
                 {"payment_hash": payment_hash, "payment_preimage": preimage}
             )
             settlement = self.wait_for_spend(commitment["hash"])
             code_tx = self.current_contract_code_tx()
-            # 证明点 4：结算确实执行当前部署的 commitment-lock。
             assert {
                 "out_point": {"tx_hash": code_tx, "index": "0x0"},
                 "dep_type": "code",
             } in settlement["cell_deps"], settlement["cell_deps"]
-            # 证明点 4：按 V1 自身版本核对（97 字节条目、精确 32 字节 hash、清单恰为该片）。
             witness = self._parse_settlement(
                 settlement, "v1", [(payment_hash, part_on_direct)]
             )
-            # 证明点 4：链上消费用的是真实原像，且只兑付 V1 这一片。
             assert witness.unlocks[0].preimage == bytes.fromhex(
                 preimage.removeprefix("0x")
             ), witness.unlocks
 
-            # The other (Legacy) part is still locked on both ends and the
-            # payment has not been marked Success while that part is unsecured.
-            # 证明点 5：另一片（Legacy）在付款端仍未终态。
+            # 3. 无条件等 CURRENT_DEV 付款方识别有效原像进入 Success，同时确认 Legacy 片仍在两端锁定。
+            self.wait_payment_state(payer, payment_hash, "Success", timeout=660)
+            settled_payment = payer.get_client().get_payment(
+                {"payment_hash": payment_hash}
+            )
+            assert settled_payment["payment_preimage"] == preimage, settled_payment
+
             payer_legacy = self._wait_until(
                 lambda: self._tlc_in(payer, payer_bridge_id, payment_hash) or None,
-                "the Legacy split to stay on the payer side",
+                "Legacy 分片在付款端仍锁定",
                 timeout=120,
             )
             assert not tlc_is_terminal(payer_legacy[0]), payer_legacy
-            # 证明点 5：同一片在收款端也仍未终态 —— 单片的链上结算没有连带处理另一片。
+            assert (
+                int(self._channel(payer, payer_bridge_id)["offered_tlc_balance"], 16)
+                == outbound[payer_bridge_id]
+            )
             payee_legacy = self._wait_until(
                 lambda: self._tlc_in(payee, bridge_payee_id, payment_hash) or None,
-                "the Legacy split to stay on the payee side",
+                "Legacy 分片在收款端仍锁定",
                 timeout=120,
             )
             assert not tlc_is_terminal(payee_legacy[0]), payee_legacy
-            # 证明点 5：那一片还没安全兑现，整笔付款就不得被标记成功。
-            partial = payer.get_client().get_payment({"payment_hash": payment_hash})
-            assert partial["status"] != "Success", partial
-            # 证明点 6：已结算的 V1 片在付款端最终进入终态。链上消费先确认，付款端随后才由
-            # 节点自身的链上对账把这个 offered TLC 收尾（本机实测约 4 分钟，触发节奏不完全由
-            # 测试控制）。这是典型的上链触发查询，由 FIBER_ASSERT_ONCHAIN_TLC_QUERY 门控：关时
-            # 不等这个终态；开启时才等到终态并留足余量。
-            if onchain_tlc_query_enabled():
-                self._wait_until(
-                    lambda: all(
-                        tlc_is_terminal(tlc)
-                        for tlc in self._tlc_in(payer, direct_id, payment_hash)
-                    )
-                    and self._tlc_in(payer, direct_id, payment_hash),
-                    "the settled V1 split to reach a terminal state on the payer side",
-                    timeout=600,
-                )
-            # 证明点 6：单片链上结算不得把发票写成 Paid。hold 发票离开 Received 只有兑现
-            # （→Paid）与显式 cancel_invoice（→Cancelled）两条路径；本场景里 V1 片所在通道
-            # 已被强关、桥接片仍锁定且 bridge 已离线，两条路径都不会发生，所以发票只能停在
-            # Received（见 reviews/review-feedback.md 中 H32V2-13 的确认口径）。
-            partial_invoice = payee.get_client().get_invoice(
-                {"payment_hash": payment_hash}
+            assert (
+                int(self._channel(payee, bridge_payee_id)["received_tlc_balance"], 16)
+                == inbound[bridge_payee_id]
             )
-            assert partial_invoice["status"] == "Received", partial_invoice
-        finally:
-            # 证明点 7：恢复桥梁与连接，避免污染同类后续用例。
+            assert int(time.time() * 1000) < legacy_expiry
+
+            # 4. 到期前恢复桥节点 B，核对第二片精确到账一次、发票 Paid，并做直连链上与桥路双口径对账。
             self._restart(bridge, [payer, payee])
+            bridge_restarted = True
+        finally:
+            if not bridge_restarted:
+                self._restart(bridge, [payer, payee])
+
+        self.wait_invoice_state(payee, payment_hash, "Paid", timeout=240)
+        self._wait_until(
+            lambda: int(self._channel(payee, bridge_payee_id)["local_balance"], 16)
+            == payee_before_bridge + inbound[bridge_payee_id]
+            and int(self._channel(payee, bridge_payee_id)["received_tlc_balance"], 16)
+            == 0
+            and int(self._channel(payer, payer_bridge_id)["offered_tlc_balance"], 16)
+            == 0
+            and int(self._channel(bridge, payer_bridge_id)["received_tlc_balance"], 16)
+            == 0
+            and int(self._channel(bridge, bridge_payee_id)["offered_tlc_balance"], 16)
+            == 0,
+            "恢复桥节点后第二片精确结算并清零在途",
+            timeout=240,
+        )
+        assert (
+            payer_before_bridge
+            - int(self._channel(payer, payer_bridge_id)["local_balance"], 16)
+            == outbound[payer_bridge_id]
+        )
+        assert (
+            int(self._channel(bridge, payer_bridge_id)["local_balance"], 16)
+            - bridge_before_in
+            == outbound[payer_bridge_id]
+        )
+        assert (
+            bridge_before_out
+            - int(self._channel(bridge, bridge_payee_id)["local_balance"], 16)
+            == inbound[bridge_payee_id]
+        )
+
+        # 直连 P–R 链上完整结算核对（含实际链费与双方本金/预留）。
+        tracker = ChannelSettlement(self.ckb, COMMIT_LOCK_CODE_HASH)
+        direct_chain = tracker.track_commitment(direct_funding, direct_locks)
+        tracker.wait_commitments_spent([direct_chain], timeout=240)
+        direct_fees = tracker.settlement_fees_by_owner(direct_chain)
+        direct_principals = [bal + DEFAULT_MIN_DEPOSIT_CKB for bal in direct_before]
+        assert sum(direct_principals) == direct_chain["funding"]
+        expected_direct_net = [
+            direct_principals[0] - part_on_direct - direct_fees[0],
+            direct_principals[1] + part_on_direct - direct_fees[1],
+        ]
+        assert direct_chain["net"] == expected_direct_net, (
+            direct_chain["net"],
+            expected_direct_net,
+            direct_fees,
+        )
+        self._wait_until(
+            lambda: [
+                int(
+                    self.ckb.get_cells_capacity(
+                        {
+                            "script": lock,
+                            "script_type": "lock",
+                            "script_search_mode": "exact",
+                        }
+                    )["capacity"],
+                    16,
+                )
+                for lock in direct_locks
+            ]
+            == [w + n for w, n in zip(wallets_before, expected_direct_net)],
+            "直连 V2 强关双端链上钱包净增与账本一致",
+            timeout=180,
+        )
+
+        # 5. 收尾强关 B–R 原 funding，验证 57 字节 Legacy 布局闭环。
+        _, bridged_commitment = self._force_close_commitment(bridge, bridge_payee_id)
+        self._assert_commitment_layout(bridged_commitment, "legacy")
 
 
 class _MixedVersionAdversarialSupport(_MixedVersionMppSupport):
@@ -905,13 +954,15 @@ class _MixedVersionAdversarialSupport(_MixedVersionMppSupport):
                     outpoints[channel_id]
                 ), f"Legacy channel {channel_id} changed on {fiber.tmp_path}"
 
-    def _open_mixed_long_path(self, payer, relay1, relay2, payee):
+    def _open_mixed_long_path(
+        self, payer, relay1, relay2, payee, target_version=FiberConfigPath.CURRENT_DEV
+    ):
         # Both downstream peers lack the full-hash announcement at channel open.
         # Keep the instrumented peer on its own store; only migrate V091 nodes.
         hop3 = self.open_channel(relay2, payee, LONG_PATH_CAPACITY, 0)
-        upgrades = [(relay2, FiberConfigPath.CURRENT_DEV)]
+        upgrades = [(relay2, target_version)]
         if payee.fiber_config_enum is FiberConfigPath.V091_DEV:
-            upgrades.append((payee, FiberConfigPath.CURRENT_DEV))
+            upgrades.append((payee, target_version))
         self._upgrade_legacy_channels([(relay2, payee, hop3)], upgrades)
         hop1 = self.open_channel(payer, relay1, LONG_PATH_CAPACITY, 0)
         hop2 = self.open_channel(relay1, relay2, LONG_PATH_CAPACITY, 0)
@@ -1414,68 +1465,25 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
     # ------------------------------------------------------------------ H32V2-32
 
     # TEST-MAP: H32V2-32
-    # TEST-EVIDENCE-BEGIN: H32V2-32
-    # Evidence | covered | 与 H32V2-30 同一「上游 V1→下游 Legacy」三跳拓扑，但下游对端改用
-    # 普通旧版节点 V091_DEV（不宣告完整哈希 → 协商 Legacy），不依赖对抗/故障注入夹具；
-    # 判别输入换成完整 32 字节 hash 正确的真实原像：invoice hash == sha256(preimage)。
-    # 下游链上结算由**提供该 TLC 的一侧（relay2）**强关触发：只有它的承诺带着这笔 offered TLC，
-    # 对端才有可被消费的精确 TLC；若让收款方强关，链上承诺里没有该 TLC，无从结算。
-    # 实际证明：链上消费 witness 按 Legacy 解析、清单恰为该笔 TLC、解锁原像等于真实 preimage、
-    # 完整 hash 与原像摘要相等；发起端付款 Success 且记录的原像就是该原像；下游对端按该笔金额
-    # 减去该笔结算交易的真实矿工费**链上到账**（强制 shutdown 后链上取回的资金不会写回 closed
-    # channel 的 local_balance，故只以链上 capacity 增量核对）；两跳上游通道保持 ChannelReady、
-    # 无 shutdown_transaction_hash、余额只按该笔付款与真实手续费变动；上游 TLC 全部离开进行中
-    # 状态（终态集合枚举），没有悬挂。
-    # partial: “中继向上游传播成功”只能由“上游两跳 TLC 全部为终态 + 发起端 Success + 余额不变”
-    #   推断；中继持久化的原像库没有 RPC 可读。因此预期文字里“上游 TLC 按成功路径终态收尾”暂不
-    #   写死状态名，测试接受成功路径与撤销路径两类终态名（见下）。对端到账用其账户链上 capacity
-    #   增量判定（基线在强关前采样），该增量是账户级别的、不是某个通道的余额。
-    # not covered: 反向长链路（上游 Legacy→下游 V1，需另立 ID）；xUDT；超过三跳；启用重试的路由。
-    # TEST-EVIDENCE-END H32V2-32
-    # H32V2-32 评审行（reviews/full-payment-hash-settlement-v2.md）：
-    #   场景：至少三跳链路混用 V1/Legacy（上游 V1→下游 Legacy），付款未到期且发起端无重试机会；
-    #         下游 Legacy 对端以完整 32 字节 hash 正确的有效原像完成该跳精确 TLC 的已确认消费。
-    #   预期：中继按下游通道版本识别精确身份并证明原像完整匹配，随即向上游传播成功；发起端付款
-    #         Success 且记录的原像就是该原像，对端到账；各跳通道保持可用、余额只按该笔付款与真实
-    #         手续费变动；上游 TLC 按成功路径终态收尾，不悬挂、不按失败传播。
-    #   防止：以坏原像失败收尾的实现把完整原像匹配的正常消费一并失败，或跨版本成功无法上传导致
-    #         资金卡住。
-    # 与 H32V2-30 的对照关系：30 用坏原像（仅前缀匹配）→ 必须向上游传播失败；32 用真实原像
-    #   （完整 hash 相等）→ 必须向上游传播成功。两行合起来才能证明中继是按原像是否完整匹配
-    #   分流，而不是一律失败或一律成功。
-    # 证明点与断言的对应关系：
-    #   证明点 1（混合版本三跳拓扑、无重试）：三条通道都建好且图同步可见，显式单路由发送。
-    #   证明点 2（判别输入是完整匹配）：invoice hash 由 sha256(preimage) 算出，并同时断言它
-    #     不等于 30 那种“仅改尾字节”的 hash，排除把前缀匹配当完整匹配。
-    #   证明点 3（在途且证据未到）：发票 Received、付款 Inflight，三跳×两端共六条 TLC 记录
-    #     全部 Committed；链上确认前付款不得提前改变终态。
-    #   证明点 4（链上消费按下游自身版本且精确匹配）：对端强关的承诺 args 为 57 字节 Legacy；
-    #     结算 witness 按 legacy 解析、清单恰为该笔金额、解锁原像等于真实 preimage，且
-    #     sha256(preimage) == invoice hash（完整 32 字节相等 —— 本行的判别性断言）。
-    #   证明点 5（成功上传、不悬挂）：上游四条 (通道, 方向) 视图的 TLC 全部离开进行中状态
-    #     （COMMITTED_STATUSES 之外的终态），且付款 Success、记录原像等于真实原像 —— 说明这次
-    #     完整匹配的消费被当作成功向上游传播，而不是失败。
-    #   证明点 6（资金落在对端、余额只按该笔变动）：下游对端 local_balance 增加恰为该笔金额、
-    #     其 received_tlc_balance 归零；上游四条视图的 local/remote 余额与发起前逐字段相同
-    #     （中继不因这次链上消费被扣上游的钱，也不多收）。
-    #   证明点 7（通道保持可用）：四条上游视图通道仍 ChannelReady 且没有进入强关，付款没有
-    #     把长链路打散。
-    #   证明点 8（payer 成功付款）：付款 Success、无 failed_error、返回原像就是本测试原像，
-    #     且手续费非零。
-    #   证明点 9（payer 侧资金变动）：两跳都从本地余额扣走，两跳支出之和 >= 该笔金额（收款方
-    #     不被扣转发费）且 <= 该笔金额 + 1% relay 手续费额度。
-    #   证明点 10（链路资金守恒）：relay 的两跳变动大小相等、方向相反（钱穿过去，只留下转发费）。
-
-    @pytest.mark.skip(reason="暂缓旧库升级：混合路由的活动 Legacy 通道升级路径待调整")
     def test_mixed_version_long_path_full_preimage_success(self):
+        """
+        1. 建立三跳混合拓扑：payer(CURRENT_DEV)--V2-->relay1(CURRENT_DEV)--V2-->relay2(v0.10.1)--Legacy-->receiver(v0.10.1)。
+        2. 显式单路由发送足量 final_expiry_delta 持单（无重试），确认三跳六端均 Committed 且到期裕量充足。
+        3. relay2 强关末跳 Legacy 边并由 receiver 交真实原像链上领取，核对 57/85 字节布局与完整 32 字节原像匹配。
+        4. 标准配置无条件等 CURRENT_DEV 付款方 Success 与上游两跳精确单次结算、在途归零，验证 receiver 链上到账并经存续两跳发新探针付款。
+        """
+        # 1. 拓扑：payer(CURRENT_DEV)--V2-->relay1(CURRENT_DEV)--V2-->relay2(v0.10.1)--Legacy-->receiver(v0.10.1)。
         payer, relay1 = self.fiber1, self.fiber2
         relay2 = self._start_extra("relay2_32", FiberConfigPath.V091_DEV)
-        # 证明点 1：下游两端用普通 V091 节点建立 Legacy 通道，再原地升级为 CURRENT_DEV。
-        # 不用对抗/故障注入夹具：本行验证真实原像的正常消费。
         adversary = self._start_extra("adversary_32", FiberConfigPath.V091_DEV)
 
-        # 证明点 1：同 H32V2-30 的三跳拓扑：payer --V1--> relay1 --V1--> relay2 --Legacy--> adversary。
-        hop1, hop2, hop3 = self._open_mixed_long_path(payer, relay1, relay2, adversary)
+        hop1, hop2, hop3 = self._open_mixed_long_path(
+            payer, relay1, relay2, adversary, target_version=FiberConfigPath.V0101_DEV
+        )
+        for peer in (relay2, adversary):
+            info = peer.get_client().node_info()
+            assert info["version"] == "0.10.1", info
+            assert any("CHANNEL_V2" in f for f in info["features"]), info
         outpoints = [
             self._channel(payer, hop1)["channel_outpoint"],
             self._channel(relay1, hop2)["channel_outpoint"],
@@ -1484,7 +1492,6 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
         for fiber in (payer, relay1, relay2, adversary):
             self._wait_graph_outpoints(fiber, outpoints)
 
-        # 证明点 6 的基线：上游四条 (通道, 方向) 视图的 local/remote 余额。
         upstream_views = [
             (payer, hop1, "Outbound"),
             (relay1, hop1, "Inbound"),
@@ -1498,10 +1505,9 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
             )
             for index, (fiber, channel_id, _) in enumerate(upstream_views)
         }
-        # 证明点 6 的基线：通道强关后资金会链上到账，所以要记对端账户的链上 CKB
-        # （对端确实持有该笔 TLC 已由上面的 _wait_tlc_committed 断言）。
         adversary_chain_before = self._chain_ckb(adversary)
-        # 证明点 2：真实原像；invoice hash 是它的完整 sha256（判别输入与 H32V2-30 相反）。
+
+        # 2. 显式单路由发出 1 CKB 持单，核对六端均 Committed 且到期裕量充足。
         preimage = self.generate_random_preimage()
         payment_hash = self._sha256_hex(preimage)
         invoice = self._hold_single_invoice(
@@ -1525,7 +1531,6 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
                 "channel_outpoint": self._channel(relay2, hop3)["channel_outpoint"],
             },
         ]
-        # 证明点 1：显式单路由（无重试）；mine_first 先把发款落定，便于随后停自动矿工。
         payment = self._send_explicit_route(
             payer, hops, invoice, LONG_PATH_AMOUNT, mine_first=True
         )
@@ -1533,7 +1538,6 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
         self.wait_invoice_state(adversary, payment_hash, "Received", timeout=120)
         self.wait_payment_state(payer, payment_hash, "Inflight", timeout=60)
 
-        # 证明点 3：三跳 × 两端的六条 TLC 都 Committed；六者最早的 expiry 用作“未到期”判据。
         committed = [
             self._wait_tlc_committed(payer, hop1, payment_hash, timeout=180),
             self._wait_tlc_committed(relay1, hop1, payment_hash, timeout=180),
@@ -1542,16 +1546,12 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
             self._wait_tlc_committed(relay2, hop3, payment_hash, timeout=180),
             self._wait_tlc_committed(adversary, hop3, payment_hash, timeout=180),
         ]
+        self._assert_expiry_margin(committed)
         earliest_expiry = min(int(tlc["expiry"], 16) for tlc in committed)
 
-        # 证明点 4 的前置：让下游 Legacy 通道进入链上结算。
-        # 必须由**提供该 TLC 的一侧**（relay2）强关：只有它的承诺里带着这笔 offered TLC，
-        # 对端才有“可被链上消费的精确 TLC”。若反过来让收款方强关，链上承诺里根本没有这笔
-        # TLC，对手方 watchtower 无从结算（这正是此前几轮“消费永不出现”的原因）。
+        # 3. relay2 强关末跳 Legacy 边，receiver 交真实原像链上领取，验 57/85 字节布局与完整 32 字节匹配。
         _, commitment = self._force_close_commitment(relay2, hop3)
         self._assert_commitment_layout(commitment, "legacy")
-        # 关键：必须把那笔强关承诺真正挖到已确认，再等一个 epoch 满足承诺延迟。
-        # 只调 generate_epochs 不保证确认该交易；承诺不上链时 watchtower 不会结算。
         self.Miner.miner_until_tx_committed(self.node, commitment["hash"])
         self.ckb.generate_epochs("0x1", wait_time=0)
         assert (
@@ -1562,9 +1562,6 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
             payer.get_client().get_payment({"payment_hash": payment_hash})["status"]
             == "Inflight"
         ), "the payer must stay Inflight until the on-chain consumption confirms"
-        # 证明点 4：对端以真实原像完成该跳精确 TLC 的链上消费。
-        # 走正常 settle_invoice（链上关闭时由收款方的内置 watchtower 广播结算），与 H32V2-29 同一
-        # 做法；不用 create_preimage(force=True) —— 那是只给对抗对端伪造原像用的钩子。
 
         adversary.get_client().settle_invoice(
             {"payment_hash": payment_hash, "payment_preimage": preimage}
@@ -1574,8 +1571,6 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
             "Legacy commitment cell",
             timeout=420,
         )
-        # 证明点 4：确认的消费精确指向该笔 TLC，解锁原像就是真实原像，且完整 32 字节相等。
-        # expect_full_hash_match=True 已经断言解锁原像 == 本测试的原像、且 sha256(原像) == invoice hash。
         witness = self._assert_exact_tlc_claim(
             spend,
             payment_hash,
@@ -1583,59 +1578,44 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
             [(payment_hash, LONG_PATH_AMOUNT)],
             expect_full_hash_match=True,
         )
-        # 再直接比一次字节，失败时输出实际链上原像，便于区分“不是完整匹配”与“解析出错”。
         assert witness.unlocks[0].preimage == bytes.fromhex(
             preimage.removeprefix("0x")
-        ), (
-            "on-chain unlock must carry this test's preimage: "
-            f"{witness.unlocks[0].preimage.hex() if witness.unlocks[0].preimage else None} "
-            f"!= {preimage}"
-        )
-        assert (
-            int(time.time() * 1000) < earliest_expiry
-        ), f"consumption confirmed after the earliest recorded TLC expiry {earliest_expiry}"
+        ), witness.unlocks
+        assert int(time.time() * 1000) < earliest_expiry
 
-        # 证明点 5：这次“完整匹配”的消费必须被当作成功上传：付款 Success 且原像正确。
-        # 上链产出的付款查询终态由 FIBER_ASSERT_ONCHAIN_TLC_QUERY 门控；关时只核对没有被判成失败。
-        if onchain_tlc_query_enabled():
-            self.wait_payment_state(payer, payment_hash, "Success", timeout=660)
-            settled = payer.get_client().get_payment({"payment_hash": payment_hash})
-            assert settled["status"] == "Success", settled
-            assert settled["payment_preimage"] == preimage, settled
-        else:
-            settled = payer.get_client().get_payment({"payment_hash": payment_hash})
-            assert settled["status"] != "Failed", settled
+        # 4. 无条件等待原像传回 CURRENT_DEV 付款方、上游精确单次结算、收方链上到账，再经存续两跳发新探针。
+        self.wait_payment_state(payer, payment_hash, "Success", timeout=660)
+        settled = payer.get_client().get_payment({"payment_hash": payment_hash})
+        assert settled["status"] == "Success", settled
+        assert settled["payment_preimage"] == preimage, settled
+        assert settled["failed_error"] is None, settled
+        assert int(settled["fee"], 16) > 0, settled
+        self.wait_invoice_state(adversary, payment_hash, "Paid", timeout=660)
 
-        # 证明点 5：上游两跳的 TLC 都必须离开进行中状态并收敛，不悬挂。
-        # 上游收尾同样依赖节点把链上成功传播回上游，属上链触发的查询，由同一开关门控。
-        if onchain_tlc_query_enabled():
-
-            def upstream_resolved():
-                for fiber, channel_id, _ in upstream_views:
-                    tlcs = self._tlc_in(fiber, channel_id, payment_hash)
-                    if not tlcs:
-                        continue
-                    if any(not tlc_is_terminal(tlc) for tlc in tlcs):
-                        return None
-                return True
-
-            self._wait_until(
-                upstream_resolved,
-                "the upstream TLCs to leave the in-flight states",
-                timeout=660,
-            )
-            # 上游终态不得是“已宣告/已承诺”这些进行中状态；成功路径与撤销路径的终态名都接受，
-            # 具体名字在实测后回填评审行的预期文字。
+        def upstream_resolved():
             for fiber, channel_id, _ in upstream_views:
-                for tlc in self._tlc_in(fiber, channel_id, payment_hash):
-                    assert (
-                        tlc["status"] not in COMMITTED_STATUSES
-                    ), f"upstream TLC stayed in flight after a full-hash success: {tlc}"
+                row = self._channel(fiber, channel_id)
+                if (
+                    int(row["offered_tlc_balance"], 16) != 0
+                    or int(row["received_tlc_balance"], 16) != 0
+                ):
+                    return None
+                tlcs = self._tlc_in(fiber, channel_id, payment_hash)
+                if any(not tlc_is_terminal(tlc) for tlc in tlcs):
+                    return None
+            return True
 
-        # 证明点 6：下游对端按该笔金额**链上到账**。
-        # 注意：强制 shutdown 之后，链上取回的资金不会写回 closed channel 的 local_balance，
-        # 所以到账只能用链上 capacity（或结算交易的输出）核对，不能拿通道余额断言。
-        # 收款方净得 = 该笔 TLC 金额 - 该笔结算交易的真实矿工费。
+        self._wait_until(
+            upstream_resolved,
+            "上游两跳 TLC 离开进行中状态并在途余额归零",
+            timeout=660,
+        )
+        for fiber, channel_id, _ in upstream_views:
+            for tlc in self._tlc_in(fiber, channel_id, payment_hash):
+                assert not (
+                    set(tlc["status"].values()) & COMMITTED_STATUSES
+                ), f"upstream TLC stayed in flight after a full-hash success: {tlc}"
+
         settlement_fee = self.get_tx_message(spend["hash"])["fee"]
         delta = self._wait_until(
             lambda: (
@@ -1644,37 +1624,11 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
                 >= LONG_PATH_AMOUNT - settlement_fee
                 else None
             ),
-            "the adversary to receive the full-hash amount on chain",
+            "receiver 链上收到完整原像对应金额",
             timeout=180,
         )
-        assert (
-            delta >= LONG_PATH_AMOUNT - settlement_fee
-        ), f"adversary on-chain delta {delta} < {LONG_PATH_AMOUNT} - fee {settlement_fee}"
+        assert delta >= LONG_PATH_AMOUNT - settlement_fee
 
-        # 证明点 8：payer 成功付款 —— 付款 Success、返回原像就是本测试的原像，且确实付了手续费。
-        # 上链产出的付款查询终态由 FIBER_ASSERT_ONCHAIN_TLC_QUERY 门控；关时保留"未被判失败"与
-        # 手续费已产生这两条与资金相关的核对。
-        if onchain_tlc_query_enabled():
-            self.wait_payment_state(payer, payment_hash, "Success", timeout=660)
-            settled = payer.get_client().get_payment({"payment_hash": payment_hash})
-            assert settled["status"] == "Success", settled
-            assert settled["payment_preimage"] == preimage, settled
-            assert settled["failed_error"] is None, settled
-            assert int(settled["fee"], 16) > 0, settled
-        else:
-            settled = payer.get_client().get_payment({"payment_hash": payment_hash})
-            assert settled["status"] != "Failed", settled
-        # 证明点 9：成功后在途金额归零；实际路由金额取自付款 Committed 时的目标 TLC。
-        # 付款前 offered_tlc_balance 为零，不能用作本次付款金额。
-        self._wait_until(
-            lambda: all(
-                int(self._channel(fiber, channel_id)["offered_tlc_balance"], 16) == 0
-                for index, (fiber, channel_id, direction) in enumerate(upstream_views)
-                if direction == "Outbound"
-            ),
-            "the payer offered-TLC balances to clear",
-            timeout=180,
-        )
         payer_out = int(committed[0]["amount"], 16)
         relay_in = int(committed[1]["amount"], 16)
         relay_out = int(committed[2]["amount"], 16)
@@ -1682,44 +1636,67 @@ class TestMixedVersionLongPathSuccess(_MixedVersionAdversarialSupport):
             payer_out,
             settled,
         )
-        assert (
-            payer_out <= LONG_PATH_AMOUNT + LONG_PATH_AMOUNT // 100
-        ), f"payer outbound(TLC) {payer_out} exceeds amount + relay fee allowance: {settled}"
-        # 证明点 10：同一跳两端金额一致；中继收入 = 转出金额 + 非负转发费。
+        assert payer_out <= LONG_PATH_AMOUNT + LONG_PATH_AMOUNT // 100
         assert relay_in == payer_out, (relay_in, payer_out)
         assert relay_in >= relay_out >= LONG_PATH_AMOUNT, (relay_in, relay_out, settled)
 
-        # 证明点 6/7：付款前后余额变化方向正确，上游通道仍可用。
-        # 上面的 Committed TLC 金额核对路由金额和手续费；这里独立检查余额变化。
-        for index, (fiber, channel_id, direction) in enumerate(upstream_views):
+        expected_deltas = [
+            (-payer_out, +payer_out),
+            (+relay_in, -relay_in),
+            (-relay_out, +relay_out),
+            (+relay_out, -relay_out),
+        ]
+        for index, ((fiber, channel_id, _), (d_local, d_remote)) in enumerate(
+            zip(upstream_views, expected_deltas)
+        ):
             channel = self._channel(fiber, channel_id)
             before_local, before_remote = upstream_before[index]
-            after_local = int(channel["local_balance"], 16)
-            after_remote = int(channel["remote_balance"], 16)
-            if direction == "Outbound":
-                assert after_local < before_local, (index, before_local, after_local)
-                assert after_remote > before_remote, (
-                    index,
-                    before_remote,
-                    after_remote,
-                )
-            else:
-                assert after_local > before_local, (index, before_local, after_local)
-                assert after_remote < before_remote, (
-                    index,
-                    before_remote,
-                    after_remote,
-                )
+            assert int(channel["local_balance"], 16) == before_local + d_local, (
+                index,
+                before_local,
+                d_local,
+                channel["local_balance"],
+            )
+            assert int(channel["remote_balance"], 16) == before_remote + d_remote, (
+                index,
+                before_remote,
+                d_remote,
+                channel["remote_balance"],
+            )
             assert channel["state"]["state_name"] == "ChannelReady", channel
             assert channel.get("shutdown_transaction_hash") is None, channel
 
-        # 证明点 5/7：付款终态与长链路可用性同时成立；对端发票对已收到的金额达到 Paid。
+        # 存续两跳 payer -> relay1 -> relay2 新发探针付款验证通道仍可用。
+        probe_preimage = self.generate_random_preimage()
+        probe_hash = self._sha256_hex(probe_preimage)
+        probe_invoice = relay2.get_client().new_invoice(
+            {
+                "amount": hex(LONG_PATH_AMOUNT),
+                "currency": "Fibd",
+                "description": "H32V2-32 surviving two-hop probe",
+                "payment_preimage": probe_preimage,
+                "hash_algorithm": "sha256",
+            }
+        )
+        probe_hops = [
+            {
+                "pubkey": relay1.get_pubkey(),
+                "channel_outpoint": self._channel(payer, hop1)["channel_outpoint"],
+            },
+            {
+                "pubkey": relay2.get_pubkey(),
+                "channel_outpoint": self._channel(relay1, hop2)["channel_outpoint"],
+            },
+        ]
+        probe_sent = self._send_explicit_route(
+            payer, probe_hops, probe_invoice, LONG_PATH_AMOUNT
+        )
+        assert probe_sent["payment_hash"] == probe_hash, probe_sent
+        self.wait_payment_state(payer, probe_hash, "Success", timeout=120)
         assert (
-            payer.get_client().get_payment({"payment_hash": payment_hash})["status"]
-            == "Success"
-        ), settled
-        # adversary_invoice = adversary.get_client().get_invoice(
-        #     {"payment_hash": payment_hash}
-        # )
-        # assert adversary_invoice["status"] == "Paid", adversary_invoice
-        self.wait_invoice_state(adversary, payment_hash, "Paid")
+            payer.get_client().get_payment({"payment_hash": probe_hash})[
+                "payment_preimage"
+            ]
+            == probe_preimage
+        )
+        self.wait_invoice_state(relay2, probe_hash, "Paid", timeout=120)
