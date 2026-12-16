@@ -19,15 +19,19 @@ from framework.fiber_rpc import FiberRPCClient
 from framework.config import get_tmp_path
 
 
-def wait_for_port(port, timeout=30, open=True):
+def wait_for_port(port, timeout=30, open=True, *, process=None, log_path=None):
     """Wait for a port to open or close.
 
     Args:
         port: Port number to check.
         timeout: Max seconds to wait.
         open: If True, wait until port is open; if False, wait until port is closed.
+        process: Optional subprocess.Popen handle; when ``open=True``, fail fast
+            if the process exits before the port becomes open.
+        log_path: Optional log file path included when ``process`` exits early.
 
     Raises:
+        RuntimeError: If ``process`` exits before the port becomes open.
         TimeoutError: If the port does not reach the expected state within timeout.
     """
     port = int(port)
@@ -39,6 +43,22 @@ def wait_for_port(port, timeout=30, open=True):
             is_open = result == 0
         if is_open == open:
             return
+        if open and process is not None:
+            exit_code = process.poll()
+            if exit_code is not None:
+                tail = ""
+                if log_path and os.path.isfile(log_path):
+                    lines = (
+                        Path(log_path)
+                        .read_text(errors="replace")
+                        .splitlines(keepends=True)[-20:]
+                    )
+                    if lines:
+                        tail = "\n--- node.log tail ---\n" + "".join(lines)
+                raise RuntimeError(
+                    f"Process {process.pid} exited with code {exit_code} "
+                    f"before port {port} became open{tail}"
+                )
         time.sleep(0.3)
     state = "open" if open else "closed"
     raise TimeoutError(f"Port {port} did not become {state} within {timeout}s")
@@ -66,6 +86,14 @@ class FiberConfigPath(Enum):
     ATTACK_FULL_HASH_DEV = (
         "/source/fiber/dev_config_3.yml.j2",
         "download/fiber/attack-full-payment-hash/fnn",
+    )
+
+    # V2-only p2p-tap debug RPCs built on the v0.11.0 / develop baseline
+    # (supports TxUpdate / TxAbort capture & injection without breaking
+    # the v0.10.0 full-payment-hash attack build).
+    ATTACK_P2P_V011_DEV = (
+        "/source/fiber/dev_config_3.yml.j2",
+        "download/fiber/attack-p2p-v0.11.0/fnn",
     )
 
     CURRENT_MAINNET = (
@@ -304,13 +332,20 @@ class Fiber:
         ]
         if rpc_biscuit_public_key is not None:
             command.extend(["--rpc-biscuit-public-key", rpc_biscuit_public_key])
-        with open(f"{self.tmp_path}/node.log", "a") as log:
+        log_path = f"{self.tmp_path}/node.log"
+        with open(log_path, "a") as log:
             process = self.spawn_fnn(command, env, stdout=log, stderr=subprocess.STDOUT)
         self.pid = process.pid
         # wait rpc port open (real monotonic timeout, not business time)
         try:
-            wait_for_port(self.rpc_port, timeout, open=True)
-        except TimeoutError:
+            wait_for_port(
+                self.rpc_port,
+                timeout,
+                open=True,
+                process=process,
+                log_path=log_path,
+            )
+        except (TimeoutError, RuntimeError):
             if self._coverage_child:
                 self.stop()
             raise

@@ -196,6 +196,33 @@ class P2pPeer:
             f"timed out delivering {count} captured {kind or 'message'}(s); got {delivered}"
         )
 
+    def wait_deliver_messages(self, kind=None, count=1, timeout=30):
+        """Wait until ``count`` captured inbound messages are delivered and return them.
+
+        Requires a p2p-tap build whose ``deliver_captured_fiber_messages`` returns
+        the delivered ``messages`` payloads.
+        """
+        deadline = time.time() + timeout
+        delivered_messages = []
+        while time.time() < deadline:
+            remaining = count - len(delivered_messages)
+            result = self.deliver(count=remaining, kind=kind) or {}
+            messages = list(result.get("messages") or [])
+            delivered = hex_int(result.get("delivered") or "0x0")
+            if delivered and not messages:
+                raise AssertionError(
+                    "deliver_captured_fiber_messages delivered messages without "
+                    "returning payloads"
+                )
+            delivered_messages.extend(messages)
+            if len(delivered_messages) >= count:
+                return delivered_messages
+            time.sleep(0.2)
+        raise TimeoutError(
+            f"timed out delivering {count} captured {kind or 'message'}(s); "
+            f"got {len(delivered_messages)}"
+        )
+
     def take_held(self):
         result = self.client.take_held_outbound_fiber_messages() or {}
         return list(result.get("messages") or [])
@@ -327,6 +354,15 @@ class P2pPeer:
                 "channel_id": channel_id,
                 "kind": "tx_abort",
                 "abort_message": message,
+            }
+        )
+
+    def send_tx_update(self, channel_id, tx):
+        return self.client.send_raw_channel_message(
+            {
+                "channel_id": channel_id,
+                "kind": "tx_update",
+                "tx": tx,
             }
         )
 
