@@ -2,7 +2,7 @@ name: Fiber attack FNN regressions
 
 on:
   pull_request:
-    branches: [main, v0.10.0]
+    branches: [main, v0.10.0, v0.11.0]
     paths:
       - ".github/workflows/fiber-attack-fnn.yml"
       - "download_btc.py"
@@ -10,11 +10,16 @@ on:
       - "framework/attack_fnn.py"
       - "framework/basic_fiber.py"
       - "framework/basic_p2p.py"
+      - "framework/ckb_rpc_proxy.py"
       - "framework/fiber_rpc.py"
       - "framework/p2p_peer.py"
       - "framework/test_fiber.py"
+      - "pytest.ini"
       - "scripts/build_attack_fnn.sh"
       - "test_cases/framework/test_attack_legacy_setup.py"
+      - "test_cases/framework/test_ckb_rpc_proxy_recording.py"
+      - "test_cases/framework/test_fiber_start_fail_fast.py"
+      - "test_cases/framework/test_p2p_message_versions.py"
       - "test_cases/fiber/devnet/security/**"
       - "test_cases/fiber/devnet/compatibility/**"
   workflow_dispatch:
@@ -38,6 +43,16 @@ on:
         description: Full-payment-hash branch containing the debug attack RPCs
         required: true
         default: p2p-tap-full-payment-hash-v0.10.0-rc3
+        type: string
+      v011_stock_fiber_ref:
+        description: Branch or tag used to build the unmodified v0.11.0 / develop FNN
+        required: true
+        default: develop
+        type: string
+      v011_attack_fiber_ref:
+        description: V2-only p2p-tap branch containing debug attack RPCs for v0.11.0
+        required: true
+        default: p2p-tap-v0.11.0
         type: string
 
 permissions:
@@ -159,6 +174,99 @@ jobs:
           name: fiber-attack-fnn-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             attack-fnn-artifacts
+            report
+          if-no-files-found: warn
+          retention-days: 14
+
+  attack-fnn-v011-regressions:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out integration tests
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies and CKB runtime
+        run: |
+          python -m venv venv
+          ./venv/bin/python -m pip install --upgrade pip
+          ./venv/bin/python -m pip install -r requirements.txt
+          ./venv/bin/python -m download
+          install -m 0755 download/0.202.0/ckb-cli source/ckb-cli
+
+      - name: Check v0.11.0 attack harness unit tests
+        run: >-
+          ./venv/bin/python -m pytest -o addopts= -q
+          test_cases/framework/test_p2p_message_versions.py
+          test_cases/framework/test_ckb_rpc_proxy_recording.py
+          test_cases/framework/test_fiber_start_fail_fast.py
+
+      - name: Build stock develop and v0.11.0 p2p-tap attack FNN binaries
+        env:
+          FIBER_BUILD_DIR: ${{ runner.temp }}/fiber-attack-v011-build
+          STOCK_FIBER_REPOSITORY: ${{ inputs.stock_fiber_repository || 'https://github.com/nervosnetwork/fiber.git' }}
+          STOCK_FIBER_REF: ${{ inputs.v011_stock_fiber_ref || 'develop' }}
+          ATTACK_FIBER_REPOSITORY: ${{ inputs.attack_fiber_repository || 'https://github.com/gpBlockchain/fiber.git' }}
+          ATTACK_FIBER_REF: ${{ inputs.v011_attack_fiber_ref || 'p2p-tap-v0.11.0' }}
+          ATTACK_DESTINATION: ${{ github.workspace }}/download/fiber/attack-p2p-v0.11.0/fnn
+          PROVENANCE_FILE: ${{ github.workspace }}/download/fiber/provenance-v0.11.0.env
+        run: ./scripts/build_attack_fnn.sh --v011
+
+      - name: Verify v0.11.0 binary roles and provenance
+        run: |
+          set -euo pipefail
+          test -x download/fiber/current/fnn
+          test -x download/fiber/attack-p2p-v0.11.0/fnn
+          test -s download/fiber/provenance-v0.11.0.env
+
+          if grep -aFq set_fiber_message_intercept download/fiber/current/fnn; then
+            echo "stock FNN unexpectedly exposes attack RPCs" >&2
+            exit 1
+          fi
+          grep -aFq set_fiber_message_intercept download/fiber/attack-p2p-v0.11.0/fnn
+          grep -aFq send_raw_channel_message download/fiber/attack-p2p-v0.11.0/fnn
+          grep -aFq tx_update download/fiber/attack-p2p-v0.11.0/fnn
+          grep -aFq abort_message download/fiber/attack-p2p-v0.11.0/fnn
+
+          cat download/fiber/provenance-v0.11.0.env
+
+      - name: Run tests marked requires_attack_fnn_v011
+        run: |
+          set -euo pipefail
+          mkdir -p attack-fnn-v011-artifacts
+          cp download/fiber/provenance-v0.11.0.env attack-fnn-v011-artifacts/
+          ./venv/bin/python -m pytest \
+            -o addopts= \
+            --strict-markers \
+            -vv -s --tb=short \
+            --junitxml=attack-fnn-v011-artifacts/junit.xml \
+            -m requires_attack_fnn_v011 \
+            test_cases/fiber/devnet/security \
+            2>&1 | tee attack-fnn-v011-artifacts/pytest.log
+
+      - name: Publish v0.11.0 source provenance
+        if: always()
+        run: |
+          if [[ -f download/fiber/provenance-v0.11.0.env ]]; then
+            {
+              printf '%s\n' '```text'
+              cat download/fiber/provenance-v0.11.0.env
+              printf '%s\n' '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload v0.11.0 attack FNN evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fiber-attack-fnn-v011-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            attack-fnn-v011-artifacts
             report
           if-no-files-found: warn
           retention-days: 14

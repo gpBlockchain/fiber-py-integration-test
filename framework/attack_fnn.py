@@ -13,6 +13,13 @@ ATTACK_FULL_HASH_FNN = os.path.join(
     get_project_root(), "download/fiber/attack-full-payment-hash/fnn"
 )
 
+# V2-only p2p-tap debug RPCs built on the v0.11.0 / develop baseline
+# (supports TxUpdate / TxAbort capture & raw injection without altering the
+# v0.10.0 full-payment-hash attack binary).
+ATTACK_P2P_V011_FNN = os.path.join(
+    get_project_root(), "download/fiber/attack-p2p-v0.11.0/fnn"
+)
+
 # Counterparty switches read by that build at start / settlement time.
 DISABLE_FULL_HASH_FEATURE_ENV = "FIBER_TEST_DISABLE_FULL_HASH_FEATURE"
 ALLOW_FULL_HASH_MISMATCH_ENV = "FIBER_TEST_ALLOW_FULL_HASH_MISMATCH"
@@ -35,4 +42,16 @@ def requires_attack_fnn(test_item):
             and os.access(ATTACK_FULL_HASH_FNN, os.X_OK)
         ),
         reason=f"executable full-hash attack fnn not found at {ATTACK_FULL_HASH_FNN}",
+    )(test_item)
+
+
+def requires_attack_fnn_v011(test_item):
+    """Select v0.11.0 V2 attack-FNN CI tests and skip when the V2 build is absent."""
+    test_item = pytest.mark.requires_attack_fnn_v011(test_item)
+    return pytest.mark.skipif(
+        not (
+            os.path.isfile(ATTACK_P2P_V011_FNN)
+            and os.access(ATTACK_P2P_V011_FNN, os.X_OK)
+        ),
+        reason=f"executable v0.11.0 p2p-tap attack fnn not found at {ATTACK_P2P_V011_FNN}",
     )(test_item)

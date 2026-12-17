@@ -14,6 +14,7 @@ Specific JSON-RPC methods can also be blocked with configurable error
 codes/messages, which is useful for simulating permanent CKB RPC failures.
 """
 
+import copy
 import http.server
 import json
 import socket
@@ -53,7 +54,28 @@ class CkbRpcProxy:
         self._notify_event = threading.Event()
         self._auto_block_method = None
         self._auto_blocked = False
+        self._recorded_requests = []
         self._lock = threading.Lock()
+
+    def request_cursor(self) -> int:
+        """Return the current count of recorded forwarded JSON-RPC calls."""
+        with self._lock:
+            return len(self._recorded_requests)
+
+    def recorded_requests(
+        self, *, since: int = 0, method: str | None = None
+    ) -> list[dict]:
+        """Return deep-copied recorded forwarded JSON-RPC calls from ``since``."""
+        with self._lock:
+            entries = self._recorded_requests[since:]
+            if method is not None:
+                entries = [entry for entry in entries if entry["method"] == method]
+            return copy.deepcopy(entries)
+
+    def clear_recorded_requests(self):
+        """Clear all recorded forwarded JSON-RPC calls."""
+        with self._lock:
+            self._recorded_requests.clear()
 
     def reject_next(self, n: int):
         """Make the next *n* requests get an immediate connection reset.
@@ -172,12 +194,34 @@ class CkbRpcProxy:
 
             @staticmethod
             def _parse_rpc(body):
-                """Parse JSON-RPC body, returning (method, id)."""
+                """Parse JSON-RPC body, returning (method, id, calls)."""
                 try:
                     rpc = json.loads(body)
-                    return rpc.get("method", ""), rpc.get("id", 0)
                 except Exception:
-                    return "", 0
+                    return "", 0, []
+                if isinstance(rpc, dict):
+                    method = rpc.get("method", "")
+                    req_id = rpc.get("id", 0)
+                    return (
+                        method,
+                        req_id,
+                        [{"method": method, "params": rpc.get("params", [])}],
+                    )
+                if isinstance(rpc, list):
+                    calls = [
+                        {
+                            "method": item.get("method", ""),
+                            "params": item.get("params", []),
+                        }
+                        for item in rpc
+                        if isinstance(item, dict)
+                    ]
+                    if calls:
+                        first = next(
+                            (item for item in rpc if isinstance(item, dict)), {}
+                        )
+                        return first.get("method", ""), first.get("id", 0), calls
+                return "", 0, []
 
             def do_POST(self):
                 # --- Pre-body check: reject_next (no need to read body) ---
@@ -193,7 +237,7 @@ class CkbRpcProxy:
 
                 content_length = int(self.headers.get("Content-Length", 0))
                 body = self.rfile.read(content_length)
-                method, req_id = self._parse_rpc(body)
+                method, req_id, rpc_calls = self._parse_rpc(body)
 
                 # --- auto_block: close listening socket on trigger method ---
                 with proxy_ref._lock:
@@ -259,7 +303,7 @@ class CkbRpcProxy:
                             return
                         proxy_ref._forwarded_count += 1
 
-                # --- Notify trigger (one-shot) ---
+                # --- Notify trigger (one-shot) and read-only call recording ---
                 with proxy_ref._lock:
                     if proxy_ref._notify_method and method == proxy_ref._notify_method:
                         proxy_ref._notify_method = None
@@ -267,6 +311,7 @@ class CkbRpcProxy:
                         logger.info("CKB RPC proxy TRIGGER: saw method '%s'", method)
                     proxy_ref._forwarded_total += 1
                     _cnt = proxy_ref._forwarded_total
+                    proxy_ref._recorded_requests.extend(rpc_calls)
 
                 logger.info("CKB RPC proxy forwarding #%d: %s", _cnt, method or "?")
 

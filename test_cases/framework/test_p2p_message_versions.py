@@ -76,3 +76,42 @@ def test_intercept_preserves_both_versions_and_can_be_cleared():
     assert params["inbound_capture_kinds"] == []
     assert params["outbound_drop_kinds"] == []
     assert params["suppress_outbound_revoke_and_ack"] is False
+
+
+def test_send_tx_update_passes_full_transaction_payload():
+    peer, client = make_peer()
+    tx = {
+        "version": "0x0",
+        "cell_deps": [],
+        "header_deps": [],
+        "inputs": [],
+        "outputs": [],
+        "outputs_data": [],
+        "witnesses": [],
+    }
+    peer.send_tx_update("0x" + "11" * 32, tx)
+    client.send_raw_channel_message.assert_called_once_with(
+        {
+            "channel_id": "0x" + "11" * 32,
+            "kind": "tx_update",
+            "tx": tx,
+        }
+    )
+
+
+def test_wait_deliver_messages_returns_payloads_and_guards_legacy_response():
+    peer, client = make_peer()
+    abort_msg = {"kind": "TxAbort", "abort_message": "Funding aborted"}
+    client.deliver_captured_fiber_messages.side_effect = [
+        {"delivered": "0x0", "messages": []},
+        {"delivered": "0x1", "messages": [abort_msg]},
+    ]
+    assert peer.wait_deliver_messages("TxAbort", count=1, timeout=1) == [abort_msg]
+    assert client.deliver_captured_fiber_messages.call_args_list[-1].args == (
+        {"kinds": ["TxAbort"], "count": "0x1"},
+    )
+
+    legacy_peer, legacy_client = make_peer()
+    legacy_client.deliver_captured_fiber_messages.return_value = {"delivered": "0x1"}
+    with pytest.raises(AssertionError, match="without returning payloads"):
+        legacy_peer.wait_deliver_messages("TxAbort", count=1, timeout=1)
