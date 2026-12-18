@@ -146,9 +146,10 @@ def test_missing_parameter(...):
 
 ### 已知运行时与稳定性约束
 
-- **`CHECK_CHANNELS_INTERVAL` 构建差异**：Fiber `crates/fiber-lib/src/fiber/network.rs` 中的 `CHECK_CHANNELS_INTERVAL` 在 `debug_assertions` 下为 `3s`、`release`（`not(debug_assertions)`）下为 `60s`（CI 使用 `release` 构型 `download/fiber/current/fnn`）。依赖 `CheckChannels` 或 `MaintainChannelTlcs` / `progress_close_v2` 周期触发的断言（如协作关闭重启重播与收口），等待窗口必须覆盖 `release` 的 `60s`（如 `90s`–`120s`），切勿按本地 `debug` `fnn` 的 `3s` 写死较短超时（如 `10s`）。
+- **仅使用 `release` 构型 `fnn`**：Fiber 测试统一只使用和考虑 `release` 构型 `fnn`（与 CI 默认的 `download/fiber/current/fnn` 一致），不使用也不兼容 `debug` 构型（否则 `scrypt` 密钥派生启动超时、周期定时器等都会偏离真实 CI 行为，例如 Hosted Watchtower 套件的 `30s` 启动等待超时）。
+- **`CHECK_CHANNELS_INTERVAL` 周期（`60s`）**：Fiber `crates/fiber-lib/src/fiber/network.rs` 中的 `CHECK_CHANNELS_INTERVAL` 在 `release` 下为 `60s`。依赖 `CheckChannels` 或 `MaintainChannelTlcs` / `progress_close_v2` 周期触发的断言（如协作关闭重启重播与收口），等待窗口必须覆盖 `60s`（如 `90s`–`120s`），不要写死 `10s` 等过短超时。
 - **`tentacle 0.7.8` 与 Linux `TIME_WAIT`**：Fiber 自 `v0.11.0-rc2` 之后的 `develop`（Fiber PR #1836）起升级至 `tentacle 0.7.8`，监听套接字默认关闭 `SO_REUSEADDR`。Linux 下若对端连入某节点 P2P 端口后该监听节点先停或原地重启复用端口，可能触发约 `60s` `TIME_WAIT` 导致 `AddrInUse` panic；跨用例应单调递增端口偏移，需要重启的节点优先作为出站建连方（或先停发起方、重启前检查端口可绑定）。
-- **失败开通道记录清理**：断言持久化的失败开通道记录（`list_channels({"only_pending": True})` 中 `channel_outpoint` 为 `None`）前，先等待该 `channel_id` 从 `list_channels({"include_closed": True})` 中消失，以确认 `on_channel_actor_stopped` 已完成清理。
+- **失败开通道记录的异步清理**：开通道在 funding 阶段失败后，节点会异步清理临时通道状态，并把失败记录落盘。要断言某次失败开通道已正确落盘时，先轮询等该 `channel_id` 从 `list_channels({"include_closed": True})` 中消失（说明临时通道状态已清完），再去 `list_channels({"only_pending": True})` 确认最终记录（状态为 `Closed` / `FUNDING_ABORTED`、带有非空 `failure_detail`、`channel_outpoint` 为 `None`），避免立刻查询读到清理中的中间态。
 - **Biscuit 鉴权 `10ms` 超时**：Fiber `crates/fiber-lib/src/rpc/biscuit.rs` 将 `DEFAULT_BISCUIT_AUTH_MAX_TIME` 写死为 `10ms`（`biscuit-auth` 按 `Instant::now()` 判定）。高负载配合多节点 `libfaketime`（`FAKETIME_NO_CACHE=1`）时可能触发瞬态 `-32999 Unauthorized: Biscuit authorization timed out`，属环境/调度超时，切勿在 RPC 客户端或 `rpc()` 辅助函数中静默重试掩盖。
 
 ## 7. PR 影响分析与最小验证
@@ -172,8 +173,7 @@ make fiber_test
 ```
 
 - 运行前检查当前 Python 环境、所需节点二进制、端口和数据目录；保留无关运行环境。
-- **Hosted Watchtower 使用 `release` 构型 `fnn`**：运行 `test_cases/fiber/devnet/watch_tower/` 中的 Hosted Watchtower 套件时，应使用与 CI 一致的 `release` 构型 `fnn`（`download/fiber/current/fnn`）。未优化 `debug` 构型的 `scrypt` 密钥派生耗时显著增加（可超过 `30s`），会超过 `test_cases/fiber/devnet/watch_tower/_hosted_wallet.py` 与 `test_hosted_watchtower_udt_settlement.py` 等处硬编码的 `30s` 启动端口等待超时。
-- **CKB 版本与 Fiber PR #1842 要求**：Fiber PR #1842（`c693541d`，`v0.11.0-rc2` 之后合入 `develop`）要求 CKB 节点版本 `>= v0.209.0`（`get_live_cell` 需返回 `block_hash` 供通道公告校验）。在本仓库仍固定 `ckb 0.202.0`（见 `download.py`、`prepare.sh`、`Makefile` 与 `framework/test_node.py`）期间，若搭配包含该提交的较新 `fnn`（如 `develop` 或后续 `v0.11.0` 版本），会触发 `DeferredChannelAnnouncementVerification` 导致路由图同步超时；测当前 `v0.11.0` 基线需使用 `v0.11.0-rc2`，或将 CKB 升级至 `>= v0.209.0`。
+- **CKB 版本与 Fiber PR #1842 要求**：包含 Fiber PR #1842（`c693541d`）及之后的版本要求 CKB 节点版本 `>= v0.209.0`（`get_live_cell` 需返回 `block_hash` 供通道公告校验）。不要搭配 `< v0.209.0` 的旧版 CKB 测试，否则会触发 `DeferredChannelAnnouncementVerification` 导致路由图同步超时。
 - 新测试放入现有分类时检查 pytest 发现规则；新增分类需检查 `Makefile` 的显式目录列表及相关 CI，不假设全目录自动接入。
 - 文档专用改动检查内容、链接与 diff，并运行映射检查即可；无需启动节点或跑完整 devnet。
 - 映射检查发现既有问题时，区分原有问题与本次回归，不跨范围修改其他评审文档。
