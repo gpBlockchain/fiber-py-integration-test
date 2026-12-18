@@ -390,11 +390,12 @@ class TestLocalForceCloseRestart(FiberTest):
            再重启一次验证 Closed 状态与 shutdown_transaction_hash 持久化。
         4. LFCR-03 负例（纯协作关闭）：双方协作关闭 ch_coop 至 WAITING_COMMITMENT_CONFIRMATION，
            确认 coop_tx 不含 commitment lock；停双端后经 CkbRpcProxy 重启 initiator_coop，
-           >= 10s 内保持 ShuttingDown，代理记录的 send_transaction 均仅为既有协作关闭恢复发出的
-           coop_tx（零 commitment 交易），且 get_transaction 仅查询 coop_tx（证明未误追踪本端
-           commitment）；挖 coop_tx 至 +4 后，initiator_coop 在单调 60s 内转为
-           Closed / {COOPERATIVE}（不误切 UNCOOPERATIVE_LOCAL），随后重启 peer_coop 同样在
-           60s 内转为 Closed / {COOPERATIVE}。
+           初始 10s 内保持 ShuttingDown，并断言若期间已有任何 send_transaction / get_transaction
+           均严格属于 coop_tx（立即拦截误追踪本端 commitment）；随后在单调 90s 内（覆盖 release
+           下 CHECK_CHANNELS_INTERVAL=60s，debug 下为 3s）等待 progress_close_v2 重播 coop_tx，
+           确认全部 send_transaction 严格等于 coop_tx（零 commitment 交易）且 get_transaction
+           集合等于 {coop_tx}；挖 coop_tx 至 +4 后，initiator_coop 与随后重启的 peer_coop 均在
+           单调 120s 内（< 300s CheckChannelsShutdown）转为 Closed / {COOPERATIVE}。
         5. LFCR-03 正例（先协作关闭再强关）：协作关闭 ch_sup 至双方均达
            WAITING_COMMITMENT_CONFIRMATION（remote_response 已落盘），停 peer_coop 并清池后，
            由 initiator_coop 调用 force=True 覆盖，确认 sup_commit_tx 入池且含 commitment lock，
@@ -545,23 +546,59 @@ class TestLocalForceCloseRestart(FiberTest):
         assert tx_status(ckb, coop_tx) in ("pending", "proposed")
 
         # 纯协作关闭重启后：restore_persisted_offline_channels 不得追踪或广播本端 commitment；
-        # 既有 3s MaintainChannelTlcs -> progress_close_v2 仅允许恢复广播并追踪 coop_tx 本身。
+        # 既有 MaintainChannelTlcs -> progress_close_v2（CHECK_CHANNELS_INTERVAL 在 network.rs:279-283
+        # 中 debug_assertions 下为 3s、release 下为 60s）仅允许恢复广播并追踪 coop_tx 本身。
+        def assert_only_coop_tx(since_cursor: int) -> list[dict]:
+            sent = proxy.recorded_requests(
+                since=since_cursor, method="send_transaction"
+            )
+            for req in sent:
+                tx = req["params"][0]
+                assert all(
+                    out["lock"]["code_hash"] != COMMIT_LOCK_CODE_HASH
+                    for out in tx["outputs"]
+                ), f"纯协作关闭重启不得广播 commitment 交易: {tx}"
+                assert tx["inputs"] == coop_tx_obj["inputs"], tx
+                assert tx["outputs"] == coop_tx_obj["outputs"], tx
+                assert tx["outputs_data"] == coop_tx_obj["outputs_data"], tx
+            get_txs = {
+                req["params"][0]
+                for req in proxy.recorded_requests(
+                    since=since_cursor, method="get_transaction"
+                )
+                if req["params"]
+            }
+            assert get_txs <= {
+                coop_tx
+            }, f"纯协作关闭重启仅应追踪 coop_tx={coop_tx}，实际查询 {get_txs}"
+            return sent
+
         cursor = proxy.request_cursor()
         self._start_existing_fiber(initiator_coop, peers=(), timeout=90)
+        # 初始 10s 内立即拦截 restore_persisted_offline_channels 误调 trace_tx(local_commitment)。
         self._assert_stays_waiting_confirmation(
             initiator_coop, ch_coop, duration_s=10.0
         )
-        coop_sent = proxy.recorded_requests(since=cursor, method="send_transaction")
-        assert coop_sent, "期望既有协作关闭恢复逻辑重播 coop_tx"
-        for req in coop_sent:
-            tx = req["params"][0]
-            assert all(
-                out["lock"]["code_hash"] != COMMIT_LOCK_CODE_HASH
-                for out in tx["outputs"]
-            ), f"纯协作关闭重启不得广播 commitment 交易: {tx}"
-            assert tx["inputs"] == coop_tx_obj["inputs"], tx
-            assert tx["outputs"] == coop_tx_obj["outputs"], tx
-            assert tx["outputs_data"] == coop_tx_obj["outputs_data"], tx
+        assert_only_coop_tx(cursor)
+
+        # 等待 progress_close_v2 触发重播 coop_tx（覆盖 release 60s CHECK_CHANNELS_INTERVAL + 余量）。
+        def wait_coop_rebroadcast():
+            row = self._get_channel(initiator_coop, ch_coop, include_closed=True)
+            assert row is not None, f"通道 {ch_coop} 意外消失"
+            assert (
+                row["state"]["state_name"] == "ShuttingDown"
+                and state_flags(row) == WAITING_CONFIRM_FLAGS
+                and row["shutdown_transaction_hash"] is None
+            ), row
+            return assert_only_coop_tx(cursor)
+
+        coop_sent = wait_for_result(
+            "等待既有协作关闭恢复逻辑重播 coop_tx",
+            wait_coop_rebroadcast,
+            timeout=90,
+        )
+        assert coop_sent
+        assert_only_coop_tx(cursor)
         coop_get_txs = {
             req["params"][0]
             for req in proxy.recorded_requests(since=cursor, method="get_transaction")
@@ -569,7 +606,7 @@ class TestLocalForceCloseRestart(FiberTest):
         }
         assert coop_get_txs == {
             coop_tx
-        }, f"纯协作关闭重启仅应追踪 coop_tx={coop_tx}，实际查询 {coop_get_txs}"
+        }, f"期望已查询 coop_tx={coop_tx}，实际查询 {coop_get_txs}"
 
         self._mine_until_committed([coop_tx])
         coop_commit_block = self._commit_block(coop_tx)
@@ -580,10 +617,11 @@ class TestLocalForceCloseRestart(FiberTest):
             ch_coop,
             "Closed",
             exact_flags={"COOPERATIVE"},
-            timeout=60,
+            timeout=120,
         )
         assert coop_init_closed["shutdown_transaction_hash"] == coop_tx
         assert self._get_channel(initiator_coop, ch_coop, include_closed=False) is None
+        assert_only_coop_tx(cursor)
         coop_get_txs_after = {
             req["params"][0]
             for req in proxy.recorded_requests(since=cursor, method="get_transaction")
@@ -593,12 +631,13 @@ class TestLocalForceCloseRestart(FiberTest):
 
         # 5. LFCR-03 正例：先完成协作关闭签名交换（remote_response 已落盘），清池后 force=True 覆盖并重启。
         self._start_existing_fiber(peer_coop, peers=(), timeout=90)
+        # release 下 peer_coop 同样需等待 CHECK_CHANNELS_INTERVAL=60s + 4s 追踪轮询；120s 仍严格 < 300s。
         coop_peer_closed = self._wait_channel_state(
             peer_coop,
             ch_coop,
             "Closed",
             exact_flags={"COOPERATIVE"},
-            timeout=60,
+            timeout=120,
         )
         assert coop_peer_closed["shutdown_transaction_hash"] == coop_tx
         assert self._get_channel(peer_coop, ch_coop, include_closed=False) is None
@@ -630,8 +669,9 @@ class TestLocalForceCloseRestart(FiberTest):
         assert tx_status(ckb, sup_coop_tx) in ("pending", "proposed")
 
         # 停 peer_coop 防止对端重播 sup_coop_tx；initiator_coop 已有 InFlightCkbTxActor 的重播
-        # 间隔为 64s，立即清池并调用 force=True 可持久化 superseded_by_force_close 并将
-        # sup_commit_tx 放入空池，随后立刻停机避免旧定时器触发。
+        # 间隔为 64s（confirmations * 2 * 8，无 cfg(debug_assertions) 差异，debug/release 一致），
+        # 立即清池并调用 force=True 可持久化 superseded_by_force_close 并将 sup_commit_tx 放入空池，
+        # 随后立刻停机避免旧定时器触发。
         self._stop_fiber(peer_coop)
         ckb.clear_tx_pool()
         # 双端同时提交同一协作关闭交易时，CKB 0.202.0 会将后到的 RBF 冲突记入 recent_reject，
