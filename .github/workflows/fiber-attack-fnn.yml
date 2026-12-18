@@ -91,7 +91,7 @@ jobs:
           ./venv/bin/python -m download_fiber
           ./venv/bin/python -m download_btc
           ./venv/bin/python -m download_lnd
-          install -m 0755 download/0.202.0/ckb-cli source/ckb-cli
+          install -m 0755 download/0.210.0/ckb-cli source/ckb-cli
 
       - name: Check attack harness compatibility
         run: >-
@@ -197,7 +197,7 @@ jobs:
           ./venv/bin/python -m pip install --upgrade pip
           ./venv/bin/python -m pip install -r requirements.txt
           ./venv/bin/python -m download
-          install -m 0755 download/0.202.0/ckb-cli source/ckb-cli
+          install -m 0755 download/0.210.0/ckb-cli source/ckb-cli
 
       - name: Check v0.11.0 attack harness unit tests
         run: >-
