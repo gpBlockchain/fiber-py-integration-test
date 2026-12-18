@@ -1435,7 +1435,7 @@ class TestLocalForceCloseRestart(FiberTest):
         self._stop_fiber(peer_race)
 
         # 8. 同批孤立启动 Path 2 节点并做初期保持断言（显式 < 300s 保护），再验证
-        #    LFCR-04 initiator_rev 与 LFCR-06 peer_race 的 60s 内收口。
+        #    LFCR-04 initiator_rev 的 60s 内收口（peer_race 已于步骤 7 收口并停机）。
         def p2_get_tx_requests(since_cursor: int) -> list[dict]:
             return [
                 req
