@@ -12,7 +12,7 @@ import requests
 from tqdm import tqdm
 
 versions = [
-    "0.202.0",
+    "0.210.0",
 ]  # Replace with your versions
 
 DOWNLOAD_DIR = "download"
