@@ -103,10 +103,13 @@ class TestLocalForceCloseRestart(FiberTest):
         try:
             super().teardown_method(method)
         finally:
-            if self.ckb_proxy is not None:
-                self.ckb_proxy.stop()
-                self.ckb_proxy = None
-            self._stop_miner()
+            try:
+                if self.ckb_proxy is not None:
+                    proxy = self.ckb_proxy
+                    self.ckb_proxy = None
+                    proxy.stop()
+            finally:
+                self._stop_miner()
 
     def _start_proxy(self) -> CkbRpcProxy:
         assert self.ckb_proxy is None
@@ -135,6 +138,9 @@ class TestLocalForceCloseRestart(FiberTest):
             rpc_port,
             p2p_port,
         )
+        # 在 prepare()/start() 前登记，与 FiberTest.start_new_fiber 一致，
+        # 确保任意初始化、启动或 RPC 就绪步骤抛错时 teardown_method 仍会 stop 并 clean。
+        self.fibers.append(fiber)
         config = {
             "ckb_rpc_url": ckb_rpc_url or self.node.rpcUrl,
             **self._base_udt_config,
@@ -147,7 +153,6 @@ class TestLocalForceCloseRestart(FiberTest):
         # so an unexpected hang cannot multiply into hours of waiting.
         fiber.get_client().try_count = 20
         fiber.get_client().timeout = 10
-        self.fibers.append(fiber)
         return fiber
 
     @staticmethod
@@ -399,16 +404,20 @@ class TestLocalForceCloseRestart(FiberTest):
         5. LFCR-03 正例（先协作关闭再强关）：协作关闭 ch_sup 至双方均达
            WAITING_COMMITMENT_CONFIRMATION（remote_response 已落盘），停 peer_coop 并清池后，
            由 initiator_coop 调用 force=True 覆盖，确认 sup_commit_tx 入池且含 commitment lock，
-           停机并离线挖至 +4 后重启 initiator_coop 与 peer_coop；initiator_coop 在单调 60s 内
-           将 ch_sup 转为 Closed / {UNCOOPERATIVE_LOCAL, WAITING_ONCHAIN_SETTLEMENT}，且重启后
-           send_transaction == []（证实覆盖标记已持久化并抑制协作关闭重播，且 Path 1 不重播）。
+           停机并离线挖至 +4 后先重启 initiator_coop；initiator_coop 在单调 60s 内将 ch_sup
+           转为 Closed / {UNCOOPERATIVE_LOCAL, WAITING_ONCHAIN_SETTLEMENT}（证实覆盖标记
+           已持久化并被 Path 1 识别），并确认该窗口内 send_transaction == []（仅确认无意外广播，
+           不单独证明 Path 1 不重播或抑制 progress_close_v2 重播 sup_coop_tx，前者由 LFCR-02
+           证明，后者属既有逻辑且通道早于 release 60s 周期关闭）；上述校验完成后再重启 peer_coop。
         6. 共享周期性关闭检查（单调 420s）：独立验证 peer_main 对 ch_main 转为 Closed /
            {UNCOOPERATIVE_REMOTE, WAITING_ONCHAIN_SETTLEMENT}，peer_coop 对 ch_sup 转为 Closed /
            {UNCOOPERATIVE_REMOTE, WAITING_ONCHAIN_SETTLEMENT}，双方 hash 精确匹配且
            include_closed=False 均不再返回。
         """
         # 1. 拓扑：initiator_main -> peer_main（LFCR-01）；initiator_coop(经 CkbRpcProxy) ->
-        # peer_coop（LFCR-03）。所有连接均由被重启方主动外连，避免监听端口进入 TIME_WAIT。
+        # peer_coop（LFCR-03）。连接均由 initiator* 主动外连，LFCR-03a 先停 initiator_coop 再停
+        # peer_coop 避免监听端口进入 TIME_WAIT；LFCR-03b 须保留 initiator_coop 在线，故仍先停
+        # peer_coop 并依赖 _wait_local_port_bindable 消化其 TIME_WAIT。
         ckb = self.node.getClient()
         proxy = self._start_proxy()
 
@@ -541,8 +550,8 @@ class TestLocalForceCloseRestart(FiberTest):
         coop_tx_obj = ckb.get_transaction(coop_tx)["transaction"]
         assert tx_status(ckb, coop_tx) in ("pending", "proposed")
 
-        self._stop_fiber(peer_coop)
         self._stop_fiber(initiator_coop)
+        self._stop_fiber(peer_coop)
         assert tx_status(ckb, coop_tx) in ("pending", "proposed")
 
         # 纯协作关闭重启后：restore_persisted_offline_channels 不得追踪或广播本端 commitment；
@@ -708,21 +717,42 @@ class TestLocalForceCloseRestart(FiberTest):
         self._mine_to_height(sup_commit_block + 4)
 
         sup_cursor = proxy.request_cursor()
-        self._start_existing_fiber(initiator_coop, peers=(), timeout=90)
-        self._start_existing_fiber(peer_coop, peers=(), timeout=90)
-
+        sup_started_at = self._start_existing_fiber(
+            initiator_coop, peers=(), timeout=90
+        )
+        # _start_existing_fiber 在 _wait_local_port_bindable 与 fiber.start()（RPC 端口
+        # 监听，不含前置端口等待与 debug scrypt/RocksDB 启动）之后、_wait_rpc_ready(timeout=90)
+        # 之前记录 sup_started_at。扣除 _wait_rpc_ready 已耗时间并保底 1.0s（避免
+        # wait_for_result 在 timeout <= 0 时跳过首次轮询），常态下严格限定 Path 1 在重启后
+        # 单调 60s 内，且即使 _wait_rpc_ready 耗满 90s 也远低于 300s CheckChannelsShutdown。
+        sup_remaining = max(1.0, 60.0 - (time.monotonic() - sup_started_at))
         sup_closed = self._wait_channel_state(
             initiator_coop,
             ch_sup,
             "Closed",
             exact_flags=EXPECTED_LOCAL_CLOSE_FLAGS,
-            timeout=60,
+            timeout=sup_remaining,
+        )
+        sup_elapsed = time.monotonic() - sup_started_at
+        self.logger.info(
+            "LFCR-03b sup_closed elapsed=%.2fs (remaining_budget=%.2fs)",
+            sup_elapsed,
+            sup_remaining,
         )
         assert sup_closed["shutdown_transaction_hash"] == sup_commit_tx, sup_closed
         assert self._get_channel(initiator_coop, ch_sup, include_closed=False) is None
+        # 仅确认重启至关闭窗口内无意外广播：不单独证明 Path 1 不主动重播（sup_commit_tx
+        # 重启前已 Committed，该性质由 LFCR-02 在 pending/unknown 态下证明），也不单独证明
+        # superseded_by_force_close 抑制了 progress_close_v2 重播 sup_coop_tx（ch_sup 在
+        # ~0-1s 即转 Closed，早于 release 60s 周期，且 sup_coop_tx 可能处于 recent_reject；
+        # channel.rs:12264 属既有逻辑）。superseded_by_force_close 已持久化并被 Path 1 识别
+        # 由上方 sup_closed 在单调 60s 内收口证明。
         assert (
             proxy.recorded_requests(since=sup_cursor, method="send_transaction") == []
         )
+        # 待 initiator_coop Path 1 收口与代理校验全部完成后再重启 peer_coop，
+        # 避免 peer_coop 的 TIME_WAIT 等待拉宽上方 60s Path 1 窗口。
+        self._start_existing_fiber(peer_coop, peers=(), timeout=90)
 
         # 6. 等待共享的 ~300s 周期性关闭检查，独立核对双端终态、交易哈希与 include_closed=False。
         peer_main_closed = self._wait_channel_state(
@@ -758,7 +788,8 @@ class TestLocalForceCloseRestart(FiberTest):
            include_closed=False 省略；核对 peer 未误报 COOPERATIVE/UNCOOPERATIVE_LOCAL。
         4. 子场景 B（从 mempool 掉出）：强关 ch_evict 入池并停机 initiator，调用 clear_tx_pool
            使 tx_status 变为 None/unknown；记录代理游标后重启 initiator，>= 10s 内确认
-           send_transaction == 0、保持 ShuttingDown、原 funding 仍 live 且 peer 仍 ChannelReady。
+           send_transaction == 0、持续轮询该 commitment、保持 ShuttingDown、原 funding 仍 live
+           且 peer 仍 ChannelReady。
         5. 再次调用 shutdown_channel(force=True)，确认 send_transaction >= 1 且同一 commitment
            重新入池；挖至 commit_block + 4，断言 initiator 在单调 60s 内转为 Closed /
            {UNCOOPERATIVE_LOCAL, WAITING_ONCHAIN_SETTLEMENT} 且 peer 未误报本端/协作关闭。
@@ -872,6 +903,14 @@ class TestLocalForceCloseRestart(FiberTest):
         self._start_existing_fiber(initiator, peers=(), timeout=90)
         self._assert_stays_waiting_confirmation(initiator, ch_evict, duration_s=10.0)
         assert proxy.recorded_requests(since=cursor_b, method="send_transaction") == []
+        traced_b = [
+            req
+            for req in proxy.recorded_requests(since=cursor_b, method="get_transaction")
+            if req["params"] and req["params"][0] == commit_tx_b
+        ]
+        assert (
+            len(traced_b) >= 2
+        ), f"期望掉池后至少 2 次 tracer 轮询，实际 {len(traced_b)}"
         assert tx_status(ckb, commit_tx_b) in (None, "unknown")
         live_funding_b = ckb.get_live_cell(
             evict_funding["index"], evict_funding["tx_hash"], False
@@ -1019,8 +1058,8 @@ class TestLocalForceCloseRestart(FiberTest):
         initiator_rev_chain_before = self._lock_capacity(initiator_rev_lock)
 
         # 3. LFCR-04：停双端避免重连触发 ChannelReestablish，恢复 K 并广播旧承诺 tx_K。
-        self._stop_fiber(peer_rev)
         self._stop_fiber(initiator_rev)
+        self._stop_fiber(peer_rev)
         shutil.rmtree(rev_fiber_dir)
         shutil.copytree(rev_backup_k, rev_fiber_dir)
 
