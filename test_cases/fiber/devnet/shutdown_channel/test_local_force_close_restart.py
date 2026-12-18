@@ -20,9 +20,24 @@ Covers nervosnetwork/fiber#1846 (fixes #1845):
   restarting from K's pending-close dir closes with shutdown_transaction_hash ==
   tx_K (!= rev_tx), peer reaches Closed / UNCOOPERATIVE_REMOTE, and exact penalty
   balances match minus both transaction fees.
-- LFCR-05: Path 2 + channel.rs fallback — restoring a ChannelReady backup while
-  its own local commitment is already confirmed stays ChannelReady initially and
-  reconciles to Closed / UNCOOPERATIVE_LOCAL via the ~300s CheckChannelsShutdown.
+- LFCR-05: Path 2 + channel.rs fallback (ChannelReady) — restoring a ChannelReady
+  backup behind a dedicated CkbRpcProxy while its own local commitment is committed
+  at tip == commit_block + 3 stays ChannelReady initially (with < 300s elapsed
+  guard and zero tx_local get_transaction/send_transaction), triggers Path 2 via
+  ~300s CheckChannelsShutdown with >= 2 follow-up tracer polls while holding
+  ChannelReady at +3 and send_transaction == [], then closes within 60s to
+  Closed / UNCOOPERATIVE_LOCAL once mined to +4.
+- LFCR-06: Competing remote force-close (Path 1 idle -> Path 2 takeover) — after
+  the initiator force-closes tx_local_race and stops, tx_local_race is evicted and
+  the peer force-closes tx_remote_race to >= +4; restarting the initiator stays
+  ShuttingDown initially (empty watched_inputs tracer idles) and reconciles via
+  ~300s CheckChannelsShutdown to Closed / UNCOOPERATIVE_REMOTE with
+  shutdown_transaction_hash == tx_remote_race (!= tx_local_race).
+- LFCR-07: Path 2 + channel.rs:10773 fallback (AwaitingChannelReady) — restoring
+  an AwaitingChannelReady / OUR_CHANNEL_READY backup while its own tx_await is
+  confirmed at >= +4 (peer offline) stays AwaitingChannelReady initially and
+  reconciles via ~300s CheckChannelsShutdown to Closed / UNCOOPERATIVE_LOCAL
+  with shutdown_transaction_hash == tx_await.
 """
 
 import os
@@ -54,6 +69,9 @@ EXPECTED_REMOTE_CLOSE_FLAGS = {
     "WAITING_ONCHAIN_SETTLEMENT",
 }
 WAITING_CONFIRM_FLAGS = {"WAITING_COMMITMENT_CONFIRMATION"}
+# 内部状态仅含 OUR_CHANNEL_READY (0b01)；crates/fiber-json-types/src/serde_utils.rs:478
+# 按 `self.0 & mask != 0` 序列化，会同时输出复合常量 CHANNEL_READY (0b11)，不含 THEIR_CHANNEL_READY。
+OUR_CHANNEL_READY_FLAGS = {"OUR_CHANNEL_READY", "CHANNEL_READY"}
 
 
 class TestLocalForceCloseRestart(FiberTest):
@@ -383,7 +401,9 @@ class TestLocalForceCloseRestart(FiberTest):
     # TEST-MAP: LFCR-03
     def test_local_force_close_reconciles_and_distinguishes_coop_close(self):
         """
-        LFCR-01 与 LFCR-03 共享同一轮 ~300s 周期性关闭检查窗口，同时以独立节点对隔离状态。
+        LFCR-01 与 LFCR-03 使用各自独立的新账户与节点对；peer_main 与 LFCR-03a/03b 并行推进，
+        因 peer_coop 在 LFCR-03b 尾声重启，会开启第二段错开的 ~300s 周期性关闭检查窗口
+        （全方法实测约 9–10 分钟）。
 
         1. 启动两组独立节点对并开通公开 CKB 通道：main 对（1000/1000 CKB，LFCR-01）与
            coop 对（两条 1000/0 CKB 通道 ch_coop 与 ch_sup，LFCR-03），随后立即停矿。
@@ -409,10 +429,10 @@ class TestLocalForceCloseRestart(FiberTest):
            已持久化并被 Path 1 识别），并确认该窗口内 send_transaction == []（仅确认无意外广播，
            不单独证明 Path 1 不重播或抑制 progress_close_v2 重播 sup_coop_tx，前者由 LFCR-02
            证明，后者属既有逻辑且通道早于 release 60s 周期关闭）；上述校验完成后再重启 peer_coop。
-        6. 共享周期性关闭检查（单调 420s）：独立验证 peer_main 对 ch_main 转为 Closed /
-           {UNCOOPERATIVE_REMOTE, WAITING_ONCHAIN_SETTLEMENT}，peer_coop 对 ch_sup 转为 Closed /
-           {UNCOOPERATIVE_REMOTE, WAITING_ONCHAIN_SETTLEMENT}，双方 hash 精确匹配且
-           include_closed=False 均不再返回。
+        6. 周期性关闭检查（单调 420s）：独立验证 peer_main 对 ch_main 转为 Closed /
+           {UNCOOPERATIVE_REMOTE, WAITING_ONCHAIN_SETTLEMENT}，peer_coop（于步骤 5 尾声重启，
+           窗口错开）对 ch_sup 转为 Closed / {UNCOOPERATIVE_REMOTE,
+           WAITING_ONCHAIN_SETTLEMENT}，双方 hash 精确匹配且 include_closed=False 均不再返回。
         """
         # 1. 拓扑：initiator_main -> peer_main（LFCR-01）；initiator_coop(经 CkbRpcProxy) ->
         # peer_coop（LFCR-03）。连接均由 initiator* 主动外连，LFCR-03a 先停 initiator_coop 再停
@@ -591,6 +611,7 @@ class TestLocalForceCloseRestart(FiberTest):
         assert_only_coop_tx(cursor)
 
         # 等待 progress_close_v2 触发重播 coop_tx（覆盖 release 60s CHECK_CHANNELS_INTERVAL + 余量）。
+        # 注：此处依赖当前 InFlightCkbTxActor 对 Pending 交易仍按周期重播的契约假设。
         def wait_coop_rebroadcast():
             row = self._get_channel(initiator_coop, ch_coop, include_closed=True)
             assert row is not None, f"通道 {ch_coop} 意外消失"
@@ -680,7 +701,8 @@ class TestLocalForceCloseRestart(FiberTest):
         # 停 peer_coop 防止对端重播 sup_coop_tx；initiator_coop 已有 InFlightCkbTxActor 的重播
         # 间隔为 64s（confirmations * 2 * 8，无 cfg(debug_assertions) 差异，debug/release 一致），
         # 立即清池并调用 force=True 可持久化 superseded_by_force_close 并将 sup_commit_tx 放入空池，
-        # 随后立刻停机避免旧定时器触发。
+        # 随后立刻停机避免旧定时器触发。已知假设：若 _stop_fiber(peer_coop) 异常接近 60s，
+        # 64s 定时器可能在清池与 force=True 间触发（常规 < 1s）。
         self._stop_fiber(peer_coop)
         ckb.clear_tx_pool()
         # 双端同时提交同一协作关闭交易时，CKB 0.202.0 会将后到的 RBF 冲突记入 recent_reject，
@@ -754,7 +776,8 @@ class TestLocalForceCloseRestart(FiberTest):
         # 避免 peer_coop 的 TIME_WAIT 等待拉宽上方 60s Path 1 窗口。
         self._start_existing_fiber(peer_coop, peers=(), timeout=90)
 
-        # 6. 等待共享的 ~300s 周期性关闭检查，独立核对双端终态、交易哈希与 include_closed=False。
+        # 6. 等待各自的 ~300s 周期性关闭检查（peer_coop 在 LFCR-03b 尾声重启，窗口错开），
+        # 独立核对双端终态、交易哈希与 include_closed=False。
         peer_main_closed = self._wait_channel_state(
             peer_main,
             ch_main,
@@ -784,8 +807,9 @@ class TestLocalForceCloseRestart(FiberTest):
            pending/proposed；记录代理游标后重启 initiator，>= 10s 内确认 send_transaction == 0、
            持续轮询该 commitment 且保持 ShuttingDown / WAITING_COMMITMENT_CONFIRMATION。
         3. 挖 ch_mempool 的 commitment 至 commit_block + 4，断言 initiator 在单调 60s 内转为
-           Closed / {UNCOOPERATIVE_LOCAL, WAITING_ONCHAIN_SETTLEMENT}，hash 匹配且
-           include_closed=False 省略；核对 peer 未误报 COOPERATIVE/UNCOOPERATIVE_LOCAL。
+           Closed / {UNCOOPERATIVE_LOCAL, WAITING_ONCHAIN_SETTLEMENT}，hash 匹配、
+           include_closed=False 省略，并复查重启至关闭全过程 send_transaction == []；
+           核对 peer 未误报 COOPERATIVE/UNCOOPERATIVE_LOCAL。
         4. 子场景 B（从 mempool 掉出）：强关 ch_evict 入池并停机 initiator，调用 clear_tx_pool
            使 tx_status 变为 None/unknown；记录代理游标后重启 initiator，>= 10s 内确认
            send_transaction == 0、持续轮询该 commitment、保持 ShuttingDown、原 funding 仍 live
@@ -869,6 +893,7 @@ class TestLocalForceCloseRestart(FiberTest):
         )
         assert closed_a["shutdown_transaction_hash"] == commit_tx_a
         assert self._get_channel(initiator, ch_mempool, include_closed=False) is None
+        assert proxy.recorded_requests(since=cursor_a, method="send_transaction") == []
         peer_row_a = self._get_channel(peer, ch_mempool, include_closed=True)
         assert peer_row_a is not None
         if peer_row_a["state"]["state_name"] == "Closed":
@@ -967,36 +992,63 @@ class TestLocalForceCloseRestart(FiberTest):
 
     # TEST-MAP: LFCR-04
     # TEST-MAP: LFCR-05
-    def test_revoked_and_channel_ready_force_close_reconcile(self):
+    # TEST-MAP: LFCR-06
+    # TEST-MAP: LFCR-07
+    def test_revoked_and_path2_force_close_reconcile(self):
         """
-        LFCR-04 与 LFCR-05 共享同一轮 ~300s 周期性关闭检查窗口，使用各自独立的新账户与节点对。
+        LFCR-04、LFCR-05、LFCR-06 与 LFCR-07 共享同一轮 ~300s 周期性关闭检查窗口，
+        使用各自独立的新账户与节点对；仅 initiator_p2 接入独占 CkbRpcProxy。
 
-        1. 启动 rev 对（peer_rev 单独设 fiber_watchtower_check_interval_seconds=5，仅加速
-           WatchtowerActor 扫描撤销交易）与 p2 对（默认配置），各开通 1000/1000 CKB 公开通道。
-        2. LFCR-04 状态备份与推进：停机备份 initiator_rev 的 fiber 目录为状态 K；重启重连后向
-           peer_rev 发送 200 CKB keysend 推进至状态 N > K（撤销 K），记录双方链上 CKB 余额后停矿。
-        3. LFCR-04 广播旧承诺：停双端，将 initiator_rev 恢复至 K 备份并孤立启动；调用 force=True
-           广播旧承诺 tx_K，核对 tx_K 消费原 funding 且去 deps 哈希匹配 K 记录，停机前后确认
-           tx_K 未上链（此时目录为 K 的 pending-close 状态）。
-        4. LFCR-05 备份 ChannelReady 并广播：停双端备份 initiator_p2 为 ChannelReady 快照；孤立
-           启动调用 force=True 广播 tx_local，核对去 deps 哈希并停机前后确认未上链，随后恢复为
-           ChannelReady 快照（重启时本地不含 ShuttingDown）。
-        5. 离线挖块使 tx_K 与 tx_local 均上链，并推进至 max(commit_block) + 4。
-        6. 孤立启动 initiator_p2（保持 peer_p2 离线避免重连干扰）与 peer_rev；等待 peer_rev
-           的 watchtower 广播惩罚交易 rev_tx 消费 tx_K:0，验证 rev_tx 全部输出归属 peer_rev，
-           挖块确认 rev_tx 并按精确公式核对双端链上余额（peer_rev 净增 funding - fee_k -
-           fee_rev，initiator_rev 净增 0）。
-        7. 在 rev_tx 已上链后孤立重启 initiator_rev（K 的 pending-close 目录），断言在单调
-           60s 内转为 Closed，shutdown_transaction_hash == tx_K 且 != rev_tx。
-        8. 核对 initiator_p2 在重启后 >= 15s 仍保持 ChannelReady（Path 1 未触发）。
-        9. 等待共享的 ~300s 周期性关闭检查（单调 420s）：initiator_p2 经 Path 2 转为 Closed /
-           {UNCOOPERATIVE_LOCAL, WAITING_ONCHAIN_SETTLEMENT} 且 hash == tx_local；peer_rev
-           转为 Closed / {UNCOOPERATIVE_REMOTE, WAITING_ONCHAIN_SETTLEMENT} 且 hash == tx_K
-           (!= rev_tx)；双方 include_closed=False 均省略对应通道。
+        1. 启动 rev 对（peer_rev 设 fiber_watchtower_check_interval_seconds=5 加速扫描）、
+           p2 对（initiator_p2 经 CkbRpcProxy 并设 fiber_watchtower_check_interval_seconds=3600
+           避免其 60s 扫描被误判为 300s Path 2 触发）、race 对与 await 对；开通 ch_rev
+           （1000/1000 CKB）、ch_p2（1000/1000 CKB）、ch_race（1000/1000 CKB）公开通道至
+           ChannelReady（await 对保持待命，待停矿后开通道停在 AwaitingChannelReady）。
+        2. LFCR-04 状态备份与推进：停机备份 initiator_rev 为状态 K；重启重连后发送 200 CKB
+           keysend 推进至 N > K，停矿并补挖 1 块后记录双方链上 CKB 余额。
+        3. LFCR-04 广播旧承诺：先停 initiator_rev 再停 peer_rev，恢复 K 并孤立启动，调用
+           force=True 广播旧承诺 tx_K，核对去 deps 哈希，停机前后确认未上链。
+        4. LFCR-07 构造 AwaitingChannelReady 并广播：停矿下 initiator_await 外连 peer_await
+           并开 1000/0 CKB 公开通道至双方完成 tx_signatures 交换 / AwaitingChannelReady
+           （await_funding 未上链，取决于哪方后发 tx_signatures），立即停 peer_await 防止收到
+           THEIR_CHANNEL_READY；挖块确认 tx_K 与 await_funding 并推进至 await_funding + 4，
+           等 initiator_await 达 AwaitingChannelReady / {OUR_CHANNEL_READY, CHANNEL_READY}
+           （不含 THEIR_CHANNEL_READY）后停机备份；
+           孤立重启调用 force=True 广播 tx_await，停机恢复 AwaitingChannelReady 备份并挖
+           tx_await 上链（确保后续清池不影响 tx_K 与 tx_await）。
+        5. LFCR-06 竞争关闭胜出：先停 initiator_race 再停 peer_race；孤立启动 initiator_race
+           强关广播 tx_local_race 并停机（停机前后未上链）；clear_tx_pool 清除 tx_local_race；
+           孤立启动 peer_race 强关广播对端承诺 tx_remote_race（!= tx_local_race），挖其上链。
+        6. LFCR-04 watchtower 惩罚与对账：孤立启动 peer_rev，等待其广播 rev_tx 消费 tx_K:0，
+           校验输出全归属 peer_rev，挖 rev_tx 上链并精确核对双端链上余额（早于 tx_local
+           打包，使 tx_local_block >= rev_block + 1）。
+        7. LFCR-05 备份 ChannelReady 并控块至 +3：先停 initiator_p2 再停 peer_p2，备份
+           ChannelReady 快照；孤立启动调用 force=True 广播 tx_local，停机恢复快照；挖
+           tx_local 上链并精确推进至 tip == tx_local_block + 3（同时确认 tx_K、rev_tx、
+           tx_await、tx_remote_race 均已 >= +4）；在重启 initiator_race 前先验证 peer_race
+           于 60s 内以 tx_remote_race 收口为 UNCOOPERATIVE_LOCAL 并停机（防止自动重连）。
+        8. 同批孤立启动 initiator_p2（记录 p2_cursor 与 p2_started_at）、initiator_race 与
+           initiator_await；满 15s 后（显式校验 elapsed < 300s）分别验证：p2 仍 ChannelReady
+           且代理无 send_transaction / get_transaction(tx_local)；race 仍 ShuttingDown（Path 1
+           空转）；await 仍 AwaitingChannelReady / {OUR_CHANNEL_READY, CHANNEL_READY}。随后启动 initiator_rev
+           （K 目录）验证 60s 内以 tx_K（!= rev_tx）收口。
+        9. 共享 ~300s 周期性关闭检查：先等 peer_rev（最早启动，须在第二轮 600s 清标志前）
+           转为 Closed / UNCOOPERATIVE_REMOTE（hash == tx_K != rev_tx）；再等 initiator_p2
+           代理观测到 get_transaction(tx_local)（全程 send_transaction == []），在 +3 保持
+           >= 12s 确认仍 ChannelReady 且后续 tracer 轮询 >= 2 次；补挖 1 块至 +4 后 60s 内
+           转为 Closed / UNCOOPERATIVE_LOCAL（hash == tx_local，send_transaction == []）；
+           最后验证 initiator_race 转为 Closed / UNCOOPERATIVE_REMOTE（hash == tx_remote_race
+           != tx_local_race），initiator_await 转为 Closed / UNCOOPERATIVE_LOCAL（hash ==
+           tx_await），所有通道 include_closed=False 省略且原 funding 均为 unknown。
         """
-        # 1. 拓扑：initiator_rev -> peer_rev（LFCR-04）；initiator_p2 -> peer_p2（LFCR-05）。
-        # 使用全新非矿工账户，确保 LFCR-04 链上余额核对不受出块奖励干扰。
+        # 1. 拓扑（全部公开 CKB 通道，独立非矿工账户）：
+        #    - initiator_rev -> peer_rev（LFCR-04，1000/1000 CKB）
+        #    - initiator_p2(经 CkbRpcProxy) -> peer_p2（LFCR-05，1000/1000 CKB）
+        #    - initiator_race -> peer_race（LFCR-06，1000/1000 CKB）
+        #    - initiator_await -> peer_await（LFCR-07，1000/0 CKB，停矿后开启）
         ckb = self.node.getClient()
+        proxy = self._start_proxy()
+
         peer_rev = self._start_node(
             "peer_rev",
             self.generate_account(1500),
@@ -1005,7 +1057,19 @@ class TestLocalForceCloseRestart(FiberTest):
         )
         initiator_rev = self._start_node("init_rev", self.generate_account(3000))
         peer_p2 = self._start_node("peer_p2", self.generate_account(1000))
-        initiator_p2 = self._start_node("init_p2", self.generate_account(3000))
+        initiator_p2 = self._start_node(
+            "init_p2",
+            self.generate_account(3000),
+            ckb_rpc_url=proxy.url,
+            # 调大 WatchtowerActor 间隔至 3600s（不可设 0：fiber-bin/src/main.rs:402 直接传给
+            # send_interval），避免其默认 60s 周期的 get_transaction(tx_local) 在代理上被
+            # 误判为 300s CheckChannelsShutdown 触发；不影响 Path 2 或 InFlightCkbTxActor。
+            extra_config={"fiber_watchtower_check_interval_seconds": 3600},
+        )
+        peer_race = self._start_node("peer_race", self.generate_account(1500))
+        initiator_race = self._start_node("init_race", self.generate_account(3000))
+        peer_await = self._start_node("peer_await", self.generate_account(1000))
+        initiator_await = self._start_node("init_await", self.generate_account(3000))
 
         peer_rev_lock = self.get_account_script(peer_rev.account_private)
         initiator_rev_lock = self.get_account_script(initiator_rev.account_private)
@@ -1025,14 +1089,30 @@ class TestLocalForceCloseRestart(FiberTest):
             1000 * CKB,
             other_config={"public": True},
         )
+        ch_race = self.open_channel(
+            initiator_race,
+            peer_race,
+            1000 * CKB,
+            1000 * CKB,
+            other_config={"public": True},
+        )
         self._wait_channel_state(peer_rev, ch_rev, "ChannelReady", timeout=60)
         self._wait_channel_state(peer_p2, ch_p2, "ChannelReady", timeout=60)
+        self._wait_channel_state(peer_race, ch_race, "ChannelReady", timeout=60)
 
         rev_ready = self._get_channel(initiator_rev, ch_rev)
         p2_ready = self._get_channel(initiator_p2, ch_p2)
-        assert rev_ready is not None and p2_ready is not None
+        race_ready = self._get_channel(initiator_race, ch_race)
+        peer_race_ready = self._get_channel(peer_race, ch_race)
+        assert (
+            rev_ready is not None
+            and p2_ready is not None
+            and race_ready is not None
+            and peer_race_ready is not None
+        )
         rev_funding = unpack_channel_outpoint(rev_ready["channel_outpoint"])
         p2_funding = unpack_channel_outpoint(p2_ready["channel_outpoint"])
+        race_funding = unpack_channel_outpoint(race_ready["channel_outpoint"])
         rev_funding_tx = ckb.get_transaction(rev_funding["tx_hash"])["transaction"]
         rev_funding_cap = int(
             rev_funding_tx["outputs"][int(rev_funding["index"], 16)]["capacity"], 16
@@ -1057,7 +1137,7 @@ class TestLocalForceCloseRestart(FiberTest):
         peer_rev_chain_before = self._lock_capacity(peer_rev_lock)
         initiator_rev_chain_before = self._lock_capacity(initiator_rev_lock)
 
-        # 3. LFCR-04：停双端避免重连触发 ChannelReestablish，恢复 K 并广播旧承诺 tx_K。
+        # 3. LFCR-04：先停 initiator_rev 再停 peer_rev，恢复 K 并广播旧承诺 tx_K。
         self._stop_fiber(initiator_rev)
         self._stop_fiber(peer_rev)
         shutil.rmtree(rev_fiber_dir)
@@ -1088,45 +1168,169 @@ class TestLocalForceCloseRestart(FiberTest):
         self._stop_fiber(initiator_rev)
         assert tx_status(ckb, tx_k) in ("pending", "proposed")
 
-        # 4. LFCR-05：备份 ChannelReady，广播 tx_local 后停机并恢复为 ChannelReady 快照。
-        p2_recorded_hash = p2_ready["latest_commitment_transaction_hash"]
-        self._stop_fiber(peer_p2)
-        self._stop_fiber(initiator_p2)
-        p2_fiber_dir = Path(initiator_p2.tmp_path) / "fiber"
-        p2_backup_ready = Path(initiator_p2.tmp_path) / "fiber.bak_ready"
-        shutil.copytree(p2_fiber_dir, p2_backup_ready)
+        # 4. LFCR-07：停矿下构造 AwaitingChannelReady / {OUR_CHANNEL_READY} 快照，
+        #    广播 tx_await 后恢复快照并挖 tx_K 与 tx_await 上链（避免后续清池误删）。
+        initiator_await.connect_peer(peer_await)
+        peer_await_pubkey = peer_await.get_pubkey()
+        wait_for_result(
+            "等待 initiator_await 连接 peer_await",
+            lambda: any(
+                p["pubkey"] == peer_await_pubkey
+                for p in self._poll_client(initiator_await).list_peers()["peers"]
+            ),
+            timeout=60,
+        )
+        initiator_await.get_client().open_channel(
+            {
+                "pubkey": peer_await_pubkey,
+                "funding_amount": hex(1000 * CKB),
+                "public": True,
+            }
+        )
 
-        self._start_existing_fiber(initiator_p2, peers=(), timeout=90)
-        initiator_p2.get_client().shutdown_channel({"channel_id": ch_p2, "force": True})
-        tx_local = self._wait_pool_spend(p2_funding, "ch_p2 funding")
-        assert self._tx_has_commitment_lock(tx_local)
-        assert self._packed_commitment_hash(tx_local) == p2_recorded_hash
+        last_await_channels: list[dict] = []
 
+        def read_await_opening():
+            nonlocal last_await_channels
+            channels = self._poll_client(initiator_await).list_channels(
+                {"include_closed": True}
+            )["channels"]
+            last_await_channels = channels
+            for row in channels:
+                if not row.get("channel_outpoint"):
+                    continue
+                name = row["state"]["state_name"]
+                flags = state_flags(row)
+                # 先发 tx_signatures 的一侧会立即进入 AwaitingChannelReady(0x0)；后发的一侧在
+                # funding_tx 确认前停留在 AwaitingTxSignatures(TX_SIGNATURES_SENT)，确认后
+                # 经 channel.rs:4372 直接转为 AwaitingChannelReady(OUR_CHANNEL_READY)。
+                if name == "AwaitingChannelReady" or (
+                    name == "AwaitingTxSignatures"
+                    and {"OUR_TX_SIGNATURES_SENT", "THEIR_TX_SIGNATURES_SENT"} <= flags
+                ):
+                    return row
+            return None
+
+        try:
+            await_opening = wait_for_result(
+                "等待 initiator_await 完成 tx_signatures 交换 / 进入 AwaitingChannelReady",
+                read_await_opening,
+                timeout=60,
+            )
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; channels={last_await_channels}") from None
+        ch_await = await_opening["channel_id"]
+        await_funding = unpack_channel_outpoint(await_opening["channel_outpoint"])
+        wait_for_result(
+            "等待 ch_await funding 交易进入交易池",
+            lambda: tx_status(ckb, await_funding["tx_hash"]) in ("pending", "proposed"),
+            timeout=60,
+        )
+        # 停 peer_await（后续不再重启）以阻止 THEIR_CHANNEL_READY 到达。
+        self._stop_fiber(peer_await)
+
+        self._mine_until_committed([tx_k, await_funding["tx_hash"]])
+        tx_k_block = self._commit_block(tx_k)
+        await_funding_block = self._commit_block(await_funding["tx_hash"])
+        self._mine_to_height(max(ckb.get_tip_block_number(), await_funding_block + 4))
+        await_ready = self._wait_channel_state(
+            initiator_await,
+            ch_await,
+            "AwaitingChannelReady",
+            exact_flags=OUR_CHANNEL_READY_FLAGS,
+            timeout=60,
+        )
+        await_recorded_hash = await_ready["latest_commitment_transaction_hash"]
+
+        self._stop_fiber(initiator_await)
+        await_fiber_dir = Path(initiator_await.tmp_path) / "fiber"
+        await_backup_dir = Path(initiator_await.tmp_path) / "fiber.bak_await"
+        shutil.copytree(await_fiber_dir, await_backup_dir)
+
+        self._start_existing_fiber(initiator_await, peers=(), timeout=90)
         self._wait_channel_state(
-            initiator_p2,
-            ch_p2,
+            initiator_await,
+            ch_await,
+            "AwaitingChannelReady",
+            exact_flags=OUR_CHANNEL_READY_FLAGS,
+            timeout=60,
+        )
+        initiator_await.get_client().shutdown_channel(
+            {"channel_id": ch_await, "force": True}
+        )
+        tx_await = self._wait_pool_spend(await_funding, "ch_await funding")
+        assert self._tx_has_commitment_lock(tx_await)
+        assert self._packed_commitment_hash(tx_await) == await_recorded_hash
+
+        await_before_stop = self._wait_channel_state(
+            initiator_await,
+            ch_await,
             "ShuttingDown",
             exact_flags=WAITING_CONFIRM_FLAGS,
             timeout=60,
         )
-        assert tx_status(ckb, tx_local) in ("pending", "proposed")
+        assert await_before_stop["shutdown_transaction_hash"] is None
+        assert tx_status(ckb, tx_await) in ("pending", "proposed")
 
-        self._stop_fiber(initiator_p2)
-        assert tx_status(ckb, tx_local) in ("pending", "proposed")
+        self._stop_fiber(initiator_await)
+        assert tx_status(ckb, tx_await) in ("pending", "proposed")
+        shutil.rmtree(await_fiber_dir)
+        shutil.copytree(await_backup_dir, await_fiber_dir)
 
-        shutil.rmtree(p2_fiber_dir)
-        shutil.copytree(p2_backup_ready, p2_fiber_dir)
+        self._mine_until_committed([tx_await])
+        tx_await_block = self._commit_block(tx_await)
 
-        # 5. 离线挖块使两笔 commitment 均上链，并推进至 max(commit_block) + 4。
-        self._mine_until_committed([tx_k, tx_local])
-        tx_k_block = self._commit_block(tx_k)
-        tx_local_block = self._commit_block(tx_local)
-        self._mine_to_height(max(tx_k_block, tx_local_block) + 4)
+        # 5. LFCR-06：initiator_race 强关 tx_local_race 后停机并清池，peer_race 广播
+        #    竞争承诺 tx_remote_race 胜出上链。
+        race_local_recorded_hash = race_ready["latest_commitment_transaction_hash"]
+        race_remote_recorded_hash = peer_race_ready[
+            "latest_commitment_transaction_hash"
+        ]
+        self._stop_fiber(initiator_race)
+        self._stop_fiber(peer_race)
 
-        # 6. 启动 initiator_p2（保持 peer_p2 离线）与 peer_rev，等待 rev_tx 上链并精确对账。
-        p2_started_at = self._start_existing_fiber(initiator_p2, peers=(), timeout=90)
-        assert self._poll_client(initiator_p2).list_peers()["peers"] == []
+        self._start_existing_fiber(initiator_race, peers=(), timeout=90)
+        initiator_race.get_client().shutdown_channel(
+            {"channel_id": ch_race, "force": True}
+        )
+        tx_local_race = self._wait_pool_spend(race_funding, "ch_race local funding")
+        assert self._tx_has_commitment_lock(tx_local_race)
+        assert self._packed_commitment_hash(tx_local_race) == race_local_recorded_hash
 
+        race_before_stop = self._wait_channel_state(
+            initiator_race,
+            ch_race,
+            "ShuttingDown",
+            exact_flags=WAITING_CONFIRM_FLAGS,
+            timeout=60,
+        )
+        assert race_before_stop["shutdown_transaction_hash"] is None
+        assert tx_status(ckb, tx_local_race) in ("pending", "proposed")
+
+        self._stop_fiber(initiator_race)
+        assert tx_status(ckb, tx_local_race) in ("pending", "proposed")
+
+        ckb.clear_tx_pool()
+        assert pool_spend(ckb, race_funding) is None
+        assert tx_status(ckb, tx_local_race) in (None, "unknown")
+        assert (
+            ckb.get_live_cell(race_funding["index"], race_funding["tx_hash"], False)[
+                "status"
+            ]
+            == "live"
+        )
+
+        self._start_existing_fiber(peer_race, peers=(), timeout=90)
+        peer_race.get_client().shutdown_channel({"channel_id": ch_race, "force": True})
+        tx_remote_race = self._wait_pool_spend(race_funding, "ch_race remote funding")
+        assert tx_remote_race != tx_local_race
+        assert self._tx_has_commitment_lock(tx_remote_race)
+        assert self._packed_commitment_hash(tx_remote_race) == race_remote_recorded_hash
+
+        self._mine_until_committed([tx_remote_race])
+        tx_remote_race_block = self._commit_block(tx_remote_race)
+
+        # 6. LFCR-04：启动 peer_rev 等待 rev_tx 上链并精确对账（早于 tx_local 广播打包）。
         self._start_existing_fiber(peer_rev, peers=(), timeout=90)
         tx_k_obj = ckb.get_transaction(tx_k)["transaction"]
         assert len(tx_k_obj["inputs"]) == 1 and len(tx_k_obj["outputs"]) == 1, tx_k_obj
@@ -1143,9 +1347,9 @@ class TestLocalForceCloseRestart(FiberTest):
         ), rev_tx_obj["outputs"]
 
         self._mine_until_committed([rev_tx])
+        rev_block = self._commit_block(rev_tx)
         assert tx_status(ckb, tx_k) == "committed"
         assert tx_status(ckb, rev_tx) == "committed"
-        assert ckb.get_tip_block_number() >= tx_k_block + 4
 
         fee_k = self._tx_fee(tx_k)
         fee_rev = self._tx_fee(rev_tx)
@@ -1172,7 +1376,129 @@ class TestLocalForceCloseRestart(FiberTest):
             f"after={initiator_rev_chain_after}"
         )
 
-        # 7. LFCR-04：在 rev_tx 已上链后重启 initiator_rev（K 的 pending-close 目录）。
+        # 7. LFCR-05：在 rev_tx 已上链后备份 ChannelReady，广播 tx_local 并恢复快照，
+        #    精确挖至 tip == tx_local_block + 3（其余四笔交易均已 >= +4）。
+        p2_recorded_hash = p2_ready["latest_commitment_transaction_hash"]
+        self._stop_fiber(initiator_p2)
+        self._stop_fiber(peer_p2)
+        p2_fiber_dir = Path(initiator_p2.tmp_path) / "fiber"
+        p2_backup_ready = Path(initiator_p2.tmp_path) / "fiber.bak_ready"
+        shutil.copytree(p2_fiber_dir, p2_backup_ready)
+
+        self._start_existing_fiber(initiator_p2, peers=(), timeout=90)
+        initiator_p2.get_client().shutdown_channel({"channel_id": ch_p2, "force": True})
+        tx_local = self._wait_pool_spend(p2_funding, "ch_p2 funding")
+        assert self._tx_has_commitment_lock(tx_local)
+        assert self._packed_commitment_hash(tx_local) == p2_recorded_hash
+
+        p2_before_stop = self._wait_channel_state(
+            initiator_p2,
+            ch_p2,
+            "ShuttingDown",
+            exact_flags=WAITING_CONFIRM_FLAGS,
+            timeout=60,
+        )
+        assert p2_before_stop["shutdown_transaction_hash"] is None
+        assert tx_status(ckb, tx_local) in ("pending", "proposed")
+
+        self._stop_fiber(initiator_p2)
+        assert tx_status(ckb, tx_local) in ("pending", "proposed")
+
+        shutil.rmtree(p2_fiber_dir)
+        shutil.copytree(p2_backup_ready, p2_fiber_dir)
+
+        self._mine_until_committed([tx_local])
+        tx_local_block = self._commit_block(tx_local)
+        assert (
+            tx_local_block >= rev_block + 1
+        ), f"tx_local 应晚于 rev_tx 打包: tx_local_block={tx_local_block} rev_block={rev_block}"
+        self._mine_to_height(tx_local_block + 3)
+        tip_at_plus3 = ckb.get_tip_block_number()
+        assert tip_at_plus3 == tx_local_block + 3
+        assert tip_at_plus3 >= tx_k_block + 4
+        assert tip_at_plus3 >= rev_block + 4
+        assert tip_at_plus3 >= tx_await_block + 4
+        assert tip_at_plus3 >= tx_remote_race_block + 4
+
+        # 先核对 peer_race 收口并停机，避免重启 initiator_race 时 peer_store 自动重连。
+        peer_race_closed = self._wait_channel_state(
+            peer_race,
+            ch_race,
+            "Closed",
+            exact_flags=EXPECTED_LOCAL_CLOSE_FLAGS,
+            timeout=60,
+        )
+        assert (
+            peer_race_closed["shutdown_transaction_hash"] == tx_remote_race
+        ), peer_race_closed
+        assert self._get_channel(peer_race, ch_race, include_closed=False) is None
+        self._stop_fiber(peer_race)
+
+        # 8. 同批孤立启动 Path 2 节点并做初期保持断言（显式 < 300s 保护），再验证
+        #    LFCR-04 initiator_rev 与 LFCR-06 peer_race 的 60s 内收口。
+        def p2_get_tx_requests(since_cursor: int) -> list[dict]:
+            return [
+                req
+                for req in proxy.recorded_requests(
+                    since=since_cursor, method="get_transaction"
+                )
+                if req["params"] and req["params"][0] == tx_local
+            ]
+
+        p2_cursor = proxy.request_cursor()
+        p2_started_at = self._start_existing_fiber(initiator_p2, peers=(), timeout=90)
+        race_started_at = self._start_existing_fiber(
+            initiator_race, peers=(), timeout=90
+        )
+        await_started_at = self._start_existing_fiber(
+            initiator_await, peers=(), timeout=90
+        )
+
+        early_wait = 15.0 - (
+            time.monotonic() - max(p2_started_at, race_started_at, await_started_at)
+        )
+        if early_wait > 0:
+            time.sleep(early_wait)
+
+        p2_early_elapsed = time.monotonic() - p2_started_at
+        assert (
+            p2_early_elapsed < 300.0
+        ), f"p2_early 检查已超 300s Path 2 周期: elapsed={p2_early_elapsed:.2f}s"
+        assert self._poll_client(initiator_p2).list_peers()["peers"] == []
+        p2_early = self._get_channel(initiator_p2, ch_p2, include_closed=True)
+        assert p2_early is not None
+        assert p2_early["state"]["state_name"] == "ChannelReady", p2_early
+        assert proxy.recorded_requests(since=p2_cursor, method="send_transaction") == []
+        assert (
+            p2_get_tx_requests(p2_cursor) == []
+        ), f"LFCR-05 重启初期不应查询 tx_local: {p2_get_tx_requests(p2_cursor)}"
+
+        race_early_elapsed = time.monotonic() - race_started_at
+        assert (
+            race_early_elapsed < 300.0
+        ), f"race_early 检查已超 300s Path 2 周期: elapsed={race_early_elapsed:.2f}s"
+        assert self._poll_client(initiator_race).list_peers()["peers"] == []
+        race_early = self._get_channel(initiator_race, ch_race, include_closed=True)
+        assert race_early is not None
+        assert (
+            race_early["state"]["state_name"] == "ShuttingDown"
+            and state_flags(race_early) == WAITING_CONFIRM_FLAGS
+            and race_early["shutdown_transaction_hash"] is None
+        ), race_early
+
+        await_early_elapsed = time.monotonic() - await_started_at
+        assert (
+            await_early_elapsed < 300.0
+        ), f"await_early 检查已超 300s Path 2 周期: elapsed={await_early_elapsed:.2f}s"
+        assert self._poll_client(initiator_await).list_peers()["peers"] == []
+        await_early = self._get_channel(initiator_await, ch_await, include_closed=True)
+        assert await_early is not None
+        assert (
+            await_early["state"]["state_name"] == "AwaitingChannelReady"
+            and state_flags(await_early) == OUR_CHANNEL_READY_FLAGS
+            and await_early["shutdown_transaction_hash"] is None
+        ), await_early
+
         self._start_existing_fiber(initiator_rev, peers=(), timeout=90)
         rev_init_closed = self._wait_channel_state(
             initiator_rev,
@@ -1185,32 +1511,8 @@ class TestLocalForceCloseRestart(FiberTest):
         assert rev_init_closed["shutdown_transaction_hash"] != rev_tx
         assert self._get_channel(initiator_rev, ch_rev, include_closed=False) is None
 
-        # 8. LFCR-05：重启初期（>= 15s）应仍为 ChannelReady，证实 Path 1 未触发。
-        remaining = 15.0 - (time.monotonic() - p2_started_at)
-        if remaining > 0:
-            time.sleep(remaining)
-        assert self._poll_client(initiator_p2).list_peers()["peers"] == []
-        p2_early = self._get_channel(initiator_p2, ch_p2, include_closed=True)
-        assert p2_early is not None
-        assert p2_early["state"]["state_name"] == "ChannelReady", p2_early
-
-        # 9. 等待共享的 ~300s 周期性关闭检查（单调 420s），核对 LFCR-05 与 LFCR-04 终态。
-        p2_closed = self._wait_channel_state(
-            initiator_p2,
-            ch_p2,
-            "Closed",
-            exact_flags=EXPECTED_LOCAL_CLOSE_FLAGS,
-            timeout=420,
-        )
-        assert p2_closed["shutdown_transaction_hash"] == tx_local, p2_closed
-        assert self._get_channel(initiator_p2, ch_p2, include_closed=False) is None
-        assert (
-            ckb.get_live_cell(p2_funding["index"], p2_funding["tx_hash"], False)[
-                "status"
-            ]
-            == "unknown"
-        )
-
+        # 9. 等待共享的 ~300s 周期性关闭检查（单调 420s）：
+        #    先验证 peer_rev（最早启动，须在第二轮 600s 清除 WAITING_ONCHAIN_SETTLEMENT 前命中）。
         peer_rev_closed = self._wait_channel_state(
             peer_rev,
             ch_rev,
@@ -1221,3 +1523,116 @@ class TestLocalForceCloseRestart(FiberTest):
         assert peer_rev_closed["shutdown_transaction_hash"] == tx_k, peer_rev_closed
         assert peer_rev_closed["shutdown_transaction_hash"] != rev_tx
         assert self._get_channel(peer_rev, ch_rev, include_closed=False) is None
+
+        #    LFCR-05：等待 Path 2 触发 get_transaction(tx_local)（全程 send_transaction == []），
+        #    在 +3 确认下继续保持 >= 12s（覆盖 >= 2 次 4s tracer 轮询，排除跳过 tracer 假通过）。
+        def wait_p2_path2_trace():
+            assert (
+                proxy.recorded_requests(since=p2_cursor, method="send_transaction")
+                == []
+            ), "Path 2 不得对已上链的 tx_local 调用 send_transaction"
+            hits = p2_get_tx_requests(p2_cursor)
+            return hits if hits else None
+
+        wait_for_result(
+            "等待 LFCR-05 Path 2 CheckChannelsShutdown 触发 get_transaction(tx_local)",
+            wait_p2_path2_trace,
+            timeout=420,
+        )
+        p2_first_trace_elapsed = time.monotonic() - p2_started_at
+        p2_after_first_cursor = proxy.request_cursor()
+        assert ckb.get_tip_block_number() == tx_local_block + 3
+        hold_deadline = time.monotonic() + 12.0
+        while True:
+            row = self._get_channel(initiator_p2, ch_p2, include_closed=True)
+            assert row is not None
+            assert (
+                row["state"]["state_name"] == "ChannelReady"
+            ), f"LFCR-05 在 +3 确认下提前离开 ChannelReady: {row}"
+            assert (
+                proxy.recorded_requests(since=p2_cursor, method="send_transaction")
+                == []
+            )
+            rem = hold_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(1.0, rem))
+        p2_total_polls = len(p2_get_tx_requests(p2_cursor))
+        p2_followup_polls = len(p2_get_tx_requests(p2_after_first_cursor))
+        self.logger.info(
+            "LFCR-05 Path 2 +3 hold: first_trace_elapsed=%.2fs total_get_tx=%d followup_get_tx=%d tip=%d",
+            p2_first_trace_elapsed,
+            p2_total_polls,
+            p2_followup_polls,
+            ckb.get_tip_block_number(),
+        )
+        assert p2_followup_polls >= 2, (
+            f"期望 Path 2 触发后 tracer 至少持续轮询 2 次，"
+            f"实际 followup={p2_followup_polls} total={p2_total_polls}"
+        )
+
+        #    补挖 1 块至 tip == tx_local_block + 4，验证 60s 内收口且零重播。
+        self._mine_to_height(tx_local_block + 4)
+        p2_plus4_at = time.monotonic()
+        p2_closed = self._wait_channel_state(
+            initiator_p2,
+            ch_p2,
+            "Closed",
+            exact_flags=EXPECTED_LOCAL_CLOSE_FLAGS,
+            timeout=60,
+        )
+        self.logger.info(
+            "LFCR-05 closed after +4 in %.2fs", time.monotonic() - p2_plus4_at
+        )
+        assert p2_closed["shutdown_transaction_hash"] == tx_local, p2_closed
+        assert self._get_channel(initiator_p2, ch_p2, include_closed=False) is None
+        assert proxy.recorded_requests(since=p2_cursor, method="send_transaction") == []
+        assert (
+            ckb.get_live_cell(p2_funding["index"], p2_funding["tx_hash"], False)[
+                "status"
+            ]
+            == "unknown"
+        )
+
+        #    LFCR-06：initiator_race 经 Path 2 接管，收口为 UNCOOPERATIVE_REMOTE / tx_remote_race。
+        race_init_closed = self._wait_channel_state(
+            initiator_race,
+            ch_race,
+            "Closed",
+            exact_flags=EXPECTED_REMOTE_CLOSE_FLAGS,
+            timeout=420,
+        )
+        assert (
+            race_init_closed["shutdown_transaction_hash"] == tx_remote_race
+        ), race_init_closed
+        assert race_init_closed["shutdown_transaction_hash"] != tx_local_race
+        assert self._get_channel(initiator_race, ch_race, include_closed=False) is None
+        assert (
+            ckb.get_live_cell(race_funding["index"], race_funding["tx_hash"], False)[
+                "status"
+            ]
+            == "unknown"
+        )
+        self.logger.info(
+            "LFCR-06 closed: local=%s remote=%s", tx_local_race, tx_remote_race
+        )
+
+        #    LFCR-07：initiator_await 从 AwaitingChannelReady 经 Path 2 收口为 UNCOOPERATIVE_LOCAL。
+        await_closed = self._wait_channel_state(
+            initiator_await,
+            ch_await,
+            "Closed",
+            exact_flags=EXPECTED_LOCAL_CLOSE_FLAGS,
+            timeout=420,
+        )
+        assert await_closed["shutdown_transaction_hash"] == tx_await, await_closed
+        assert (
+            self._get_channel(initiator_await, ch_await, include_closed=False) is None
+        )
+        assert (
+            ckb.get_live_cell(await_funding["index"], await_funding["tx_hash"], False)[
+                "status"
+            ]
+            == "unknown"
+        )
+        self.logger.info("LFCR-07 closed: tx_await=%s", tx_await)
