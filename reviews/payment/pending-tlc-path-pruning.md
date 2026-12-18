@@ -8,7 +8,7 @@
   - 改动后（适用于包含本次改动的 `develop` 及后续合入版本，含原生与 WebAssembly 构建）：`0.01` 剪枝阈值仅基于历史成功概率判断；在途笔数衰减（指数上限封顶为 `500`）只作用于选路距离惩罚，且不再跨跳重复叠乘。直连与两跳单链路均可并发锁定至默认上限 125 笔；并行高负载通道在超过 90 笔后仍会优先选择更空闲的通道。
   - 需要注意的伴随行为：改动后默认 125 笔通道会真正触达第 126 笔满槽拒收。当前实现中，满槽错误会先以异步方式被通道层拒收、折叠为临时通道故障并写入该通道的历史失败金额，随后触发一次重路由并被无路可走错误覆盖；这既让调用方看不到具体的满槽原因，也会在短时间内（约 20.8 分钟衰减前）误拦截同一通道上更大金额的后续付款，即使已释放部分槽位。
 - **最怕出什么问题**：单通道或两跳链路仍无法稳定达到 125 笔并发；结算或取消持单后槽位与在途计数未正确扣减，导致后续付款仍受阻或分流失效；并行高负载通道失去优先分流到空闲通道的能力；第 126 笔满槽后陷入无限重试、触发强关或损坏既有 125 笔持单；或高费用空闲路径在超出手续费上限时未回退到高在途低费路径。
-- **能测到什么**：在本地 devnet 上使用未修改的真实发布版节点与公开 JSON-RPC 及运维操作（重启、断连重连），覆盖直连单通道 125 笔并发与结算/取消释放复发、两跳链路突破旧 30 笔阈值至 125 笔、第 126 笔满槽拒绝及历史记忆影响、并行直连通道高负载对称分流与双满 250 笔后第 251 笔拒绝、两跳下游被联合占满 125 笔时的中继转发失败、两跳费用与在途惩罚权衡及手续费上限回退、重启与断连重连清零内存态在途计数后的满槽改道、试算付款和显式构路入口在高在途下的行为，以及 4 节点 5 通道菱形拓扑下纯三跳 46 笔突破旧 15 笔阈值、双向共享跨链合并计数、双主路满槽自动故障切换、高负载交错结算/取消/补发、中继与发起端依次重启后的全量清仓 10 视角账本守恒。所有场景均分别独立核对各参与方通道状态、在途数量与余额守恒，不依赖仅调试构建才返回的路由字段。
+- **能测到什么**：在本地 devnet 上使用未修改的真实发布版节点与公开 JSON-RPC 及运维操作（重启、断连重连），覆盖直连单通道 125 笔并发与结算/取消释放复发、两跳链路突破旧 30 笔阈值至 125 笔、第 126 笔满槽拒绝及历史记忆影响、并行直连通道高负载对称分流与双满 250 笔后第 251 笔拒绝、两跳下游被联合占满 125 笔时的中继转发失败、两跳费用与在途惩罚权衡及手续费上限回退、重启与断连重连清零内存态在途计数后的满槽改道、试算付款和显式构路入口在高在途下的行为，以及 4 节点 5 通道菱形拓扑下纯三跳 46 笔与双向共享跨链合并计数及双主路满槽故障切换/交错清分/双重启后的全量清仓 10 视角账本守恒，并覆盖单向与双向高并发突发、满 125 协作关闭与单向 125/双向 250 强关链上结算、单通道双向 250 满槽与双重启、非对称协商上限、高在途余额不足、真实远端历史失败叠加高在途、多路径分片撞满槽，以及两跳双源并发与满槽边界双向边放边压等负向压力场景。所有场景均分别独立核对各参与方通道状态、在途数量与余额守恒，不依赖仅调试构建才返回的路由字段。
 - **测不到的**：
   - 在途惩罚指数 `500` 封顶、`499`/`500`/`501`/`1000` 精确边界、128 位无符号整数极限金额溢出与 64 位浮点数精度舍入：单通道真实上限为 125，无法在常规黑盒拓扑中稳定构造或隔离极值，应在 Fiber 上游 Rust 单元层验证。
   - 历史成功率精确阈值（`0.009999` 与 `0.01`）、低历史概率叠加高在途计数，以及 `NaN`/负数/零值概率注入：公开 JSON-RPC 无法直接注入精确内部概率值，应在 Fiber 上游 Rust 单元层验证。
@@ -19,9 +19,9 @@
   - 超过 20.8 分钟的历史失败衰减恢复全过程：受编译期 30 分钟衰减常数约束，耗时过长，不纳入常规自动化回归。
   - 协商上限小于 125（如 10）的基础限额拒绝：已有既有集成测试覆盖，且本次改动未修改通道限额校验逻辑。
   - 性能基准测试：本阶段按需求明确排除。
-  - 多路径分片满槽后的二分降额重探、跳板路由转发、私有路径提示及自付款环路在超过 90 笔在途下的组合行为：本批暂未展开，待后续确认是否单开切片。
+  - 跳板路由转发、私有路径提示及自付款环路在超过 90 笔在途下的组合行为：本批暂未展开，待后续确认是否单开切片。
 
-依据：[Fiber PR #1886](https://github.com/nervosnetwork/fiber/pull/1886)（冻结 head `acfa5d9fd342c93660eb14ae22f2bb63808a3ac0`，merge_base `ee646fd588a24b95d504d45fbd40fb3311cdca42`，base `develop` tip `c859956fd207d9e2146d63c5ef1c959afce4acf6`）、[Issue #1875](https://github.com/nervosnetwork/fiber/issues/1875)；源码核查（`acfa5d9f`）：`crates/fiber-lib/src/fiber/graph.rs`（L48-52, L271-398, L585, L612-622, L667-717, L1090-1129, L1173-1245, L1279-1415, L1584-1600, L2192-2313, L2479-2963, L2971-3109）、`crates/fiber-lib/src/fiber/history.rs`（L16-22, L137-158, L281-385, L483-520, L591-642, L672-785）、`crates/fiber-lib/src/fiber/path.rs`（L39-74）、`crates/fiber-lib/src/fiber/channel.rs`（L385, L1247-1344, L3115-3139, L5803-5809, L7035-7112, L7220-7230, L7908-7922, L8720-8728, L9110-9175）、`crates/fiber-lib/src/fiber/payment.rs`（L51-52, L462-469, L1603-1825, L1976-1996, L2026-2057, L2169-2219, L2357-2554, L2660-2840）、`crates/fiber-lib/src/fiber/network.rs`（L155, L3911-3947, L5888-5965, L6202-6217, L6672-6691）、`crates/fiber-lib/src/rpc/channel.rs`（L701-715）、`crates/fiber-lib/src/rpc/payment.rs`（L224-248, L340-373）、`crates/fiber-lib/src/utils/arithmetic.rs`（L87-95）、`crates/fiber-lib/src/errors.rs`（L54-55）；测试仓库既有 [test_max_tlc_number_in_flight.py](../../test_cases/fiber/devnet/open_channel/test_max_tlc_number_in_flight.py)、[final-hop-route-history.md](final-hop-route-history.md) 与 [send-payment-unknown-hash.md](send-payment-unknown-hash.md)。自动化用例已全部映射至 [test_pending_tlc_path_pruning.py](../../test_cases/fiber/devnet/send_payment/path/test_pending_tlc_path_pruning.py)，仅面向 `release` 构型节点运行。
+依据：[Fiber PR #1886](https://github.com/nervosnetwork/fiber/pull/1886)（冻结 head `acfa5d9fd342c93660eb14ae22f2bb63808a3ac0`，merge_base `ee646fd588a24b95d504d45fbd40fb3311cdca42`，base `develop` tip `c859956fd207d9e2146d63c5ef1c959afce4acf6`）、[Issue #1875](https://github.com/nervosnetwork/fiber/issues/1875)；源码核查（`acfa5d9f`）：`crates/fiber-lib/src/fiber/graph.rs`（L48-52, L271-398, L585, L612-622, L667-717, L1090-1129, L1173-1245, L1279-1415, L1584-1600, L2192-2313, L2479-2963, L2971-3109）、`crates/fiber-lib/src/fiber/history.rs`（L16-22, L137-158, L281-385, L483-520, L591-642, L672-785）、`crates/fiber-lib/src/fiber/path.rs`（L39-74）、`crates/fiber-lib/src/fiber/channel.rs`（L385, L1247-1344, L3115-3139, L5803-5809, L7035-7112, L7220-7230, L7908-7922, L8720-8728, L9110-9175）、`crates/fiber-lib/src/fiber/payment.rs`（L51-52, L462-469, L1603-1825, L1976-1996, L2026-2057, L2169-2219, L2357-2554, L2660-2840）、`crates/fiber-lib/src/fiber/network.rs`（L155, L3911-3947, L5888-5965, L6202-6217, L6672-6691）、`crates/fiber-lib/src/rpc/channel.rs`（L701-715）、`crates/fiber-lib/src/rpc/payment.rs`（L224-248, L340-373）、`crates/fiber-lib/src/utils/arithmetic.rs`（L87-95）、`crates/fiber-lib/src/errors.rs`（L54-55）；测试仓库既有 [test_max_tlc_number_in_flight.py](../../test_cases/fiber/devnet/open_channel/test_max_tlc_number_in_flight.py)、[final-hop-route-history.md](final-hop-route-history.md) 与 [send-payment-unknown-hash.md](send-payment-unknown-hash.md)。自动化用例已全部映射至 [test_pending_tlc_path_pruning.py](../../test_cases/fiber/devnet/send_payment/path/test_pending_tlc_path_pruning.py) 与 [test_pending_tlc_path_pruning_negative.py](../../test_cases/fiber/devnet/send_payment/path/test_pending_tlc_path_pruning_negative.py)，仅面向 `release` 构型节点运行。
 
 ## 需要你决定
 
@@ -55,6 +55,14 @@
 | `PCR-08` | - [x] 在 `A - B` 间开两条并行公开通道 `ch1`（`A` 出资 `1,200 CKB`）与 `ch2`（`A` 出资 `500 CKB`）；`A` 定向在 `ch1` 锁定 125 笔 `1 CKB` 持单（双端 `Committed`，此时 `ch1` 剩余可用流动性仍高于 `ch2`）；先执行基线探测 (a)：`A` 发 1 笔 `1 CKB` 自动路由普通付款并等结清；再执行 (b)：`A` 调用 `disconnect_peer` 断开 `B` 后重新 `connect_peer` 至双端 `ChannelReady`，发 1 笔 `1 CKB` 自动路由普通付款；最后执行 (c)：重启 `A`（保留原数据目录）至双端 `ChannelReady`，再发 1 笔 `1 CKB` 自动路由普通付款（预计 3–5 分钟，上限 9 分钟） | **不变预期**——(a)(b)(c) 三笔付款均在 `60s` 内 `Success`、`B` 发票 `Paid`，且均落在 `ch2`（每笔后 `ch2` 双端永久转移 `1 CKB`，`ch1` 仍为 125 条活跃 `Committed` TLC、在途 `125 CKB`、余额不变）；基线 (a) 期间 `A` 日志不新增 `TlcNumberExceedLimit`；断连重连与重启后 125 笔持单无丢失、无强关。**待确认**：`PCR-08` 在 (b) 断连重连与 (c) 重启后，因内存态在途计数清零且 `ch1` 剩余流动性更高，首轮尝试先命中满槽 `ch1`（`A` 的 `error` 日志各新增 1 条 `TlcNumberExceedLimit` 且写入 `ch1` 历史）再经 20ms 重试切到 `ch2` 成功，该行为是否作为现行已知限制接受 | 125 满槽配 0 空闲备选时未直接分流；或重启/断连重连清零计数后导致付款卡死失败、丢失既有持单 | P1 |
 | `PCR-09` | - [x] 在 `A - B` 单条 `1,000 CKB` 公开通道上锁定 100 笔 `1 CKB` 持单（跨过旧 90 笔阈值，双端 `Committed`）；`A` 连续 2 次对 `B` 的新 `1 CKB` 发票调用 `send_payment(dry_run=true)`；随后 `A` 分别以传 `channel_outpoint` 与不传 `channel_outpoint` 调用 `build_router(hops_info=[{pubkey: B}], amount=1 CKB)`（预计 2 分钟，上限 5 分钟） | `A` 两次 `dry_run` 均成功返回（不报 `no path found`），`get_payment` 查无试算支付记录；`build_router` 两次调用均成功返回有效单跳路由；`A`/`B` 双方 `list_channels` 活跃 `Committed` TLC 仍精确为 100 条、`offered_tlc_balance`/`received_tlc_balance` 仍精确为 `100 CKB`、`local_balance`/`remote_balance` 不变，无新增通道或强关 | `dry_run` 漏改仍剪枝或错误写入/残留支付会话与在途计数；或 `build_router` 受高在途计数误拒 | P2 |
 | `PCR-10` | - [x] 4 节点（`A, B, C, D`）菱形多阶段综合场景（5 条 `1,200 CKB` 公开通道，默认上限 125，先推送双向流动性并记录基线）：Stage 1 仅建 3 跳链 `ab`（`1,000` ppm）、`bc`（`1,000` ppm）、`cd`（`C->D` `3,000` ppm、`D->C` `1,000` ppm），`A` 自动路由向 `D` 锁定 46 笔 `1 CKB` 持单（破旧 3 跳 15 笔阈值）；Stage 2 加开 `ac`（`1,000` ppm）与 `bd`（`1,000` ppm），`A` 定向经 `A->C->B->D` 锁 50 笔（`A` 侧 `bc` 双向合计 `96 > 90`），`D` 自动路由反向向 `A` 锁 20 笔，`B` 直发 `bd` 75 笔与 `bc` 79 笔填满双通道 125 槽后，`A` 自动路由发 `1 CKB` 与 `5 CKB` 普通付款；Stage 3 交错结算 10 笔、取消 10 笔 `A->D` 持单（两条 3 跳路各 5 结 5 取）与 `D->A` 5 结 5 取，同时补发 10 笔 `1 CKB` 与 1 笔 `5 CKB` 普通付款；Stage 4 依次重启 `B` 与 `A`（保留数据目录）恢复连接与内存图后补发 1 笔 `1 CKB` 普通付款，再将全部剩余持单约一半结算、一半取消（预计 3–6 分钟，上限 12 分钟） | **Stage 1**：46 笔全部锁定（`A` `Inflight`、`D` `Received`，`ab`/`bc`/`cd` 六视角各 46 条活跃 `Committed` TLC）。**Stage 2**：`A->C->B->D` 50 笔与 `D->A` 20 笔全量锁定且与独立费率一致，`bd` 与 `bc` 正向均达 125 满槽；`A` 的 `1 CKB` 与 `5 CKB` 普通付款均在 `60s` 内 `Success` 且自动故障切换至 `A->C->D`（`fee` 分别对应 `3,000` ppm，即 `0.003 CKB` 与 `0.015 CKB`）。**Stage 3**：30 笔持单结算/取消终态在双端各自匹配，11 笔新增普通付款全部 `Success`、`D` 侧 `Paid` 且手续费匹配四条无环路径独立费率表。**Stage 4**：重启 `B` 与 `A` 后全部通道恢复 `ChannelReady`，补发 `1 CKB` 付款 `Success`；全量清仓后全网 5 条通道 10 视角均 `ChannelReady`、无关闭通道、无残留活跃 TLC、在途余额均为 `0`，且每条通道双端 `local_balance`/`remote_balance` 严格等于 `基线 ± 净转账 ± 中继手续费` | 三跳高并发重复叠乘回归、双向共享跨链合并计数干扰、双主路满槽无法故障切换、高负载交错清分错账，或中继/发起端重启后丢失持单与账本不守恒 | P1 |
+| `PCR-11` | - [x] 高并发突发撞穿 125 硬上限（使用每节点 64 个独立 HTTP keep-alive 连接的线程与 `Barrier` 同步起跑，避开 `jsonrpsee` 默认 100 连接的 HTTP 429 门限）：(a) `A - B` 单通道（`1,000 CKB`）并发发 150 笔 `1 CKB` 持单，收敛后结算 1 笔并补发 1 笔；(b) `A - B` 单通道（`1,200 CKB`，先推 `400 CKB` 至 `B`）同步并发发 `A->B` 150 笔与 `B->A` 150 笔（合计 300 笔）（预计 1–2 分钟，上限 5 分钟） | 每方向真正进入 `fnn` `send_payment` 的请求数 `>= 140`；`120s` 内收敛后双端无 `panic`、无强关、`0` 笔卡在 `Created` 中间态；每方向 `Inflight` 严格 `<= 125` 且目标精确 `== 125`（若因并发 H-1 `< 125` 必须失败并暴露真实数量），其余全部 `Failed` 或返回 RPC 错误；双端 `list_channels` 活跃 `Committed` TLC 集合与在途余额精确一致、`local_balance`/`remote_balance` 不变；(a) 结算 1 笔后补发 `1 CKB` 仍能恢复 125 条且余额净转移 `1 CKB` | 真正并发突发下超发超过 125、死锁、panic 或请求永久卡死在 `Created` 中间态 | P0 |
+| `PCR-12` | - [x] 满 125（及双向 250）在途下协作关闭与强关链上结算：(a) `A - B` 锁满 125 笔后 `A` 调用 `shutdown_channel(force=False)`，随后结算 1 笔并取消 124 笔等待协作关闭上链（上限 `180s`）；(b) `A - B` 锁满 125 笔后 `A` 强关（`force=True`），commitment tx 入块后 `B` 先揭示 1 笔再揭示 5 笔原像（`watchtower_check_interval_seconds=5`，推进 2 个 epoch）；(c) `A - B` 双向锁满 `125 + 125 = 250` 笔后 `A` 强关，commitment tx 入块后 `B` 揭示 1 笔 `A->B` 原像且 `A` 揭示 1 笔 `B->A` 原像（预计 3–5 分钟，上限 12 分钟） | (a) 若接受协作关闭，双端先进入 `ShuttingDown (AWAITING_PENDING_TLCS)` 且 125 笔无损，清完后双端 `Closed (COOPERATIVE)`，关闭交易入块且双端输出容量守恒；(b) 与 (c) 中 commitment tx 与后续链上 preimage 领取交易（含 (c) 双向各 1 笔）均成功入块，序列化字节数与 cycles 远低于 CKB 上限（记录精确字节数、witness 字节数与 cycles），双端日志无 `ExceededMaximumCycles`/`ExceededMaximumBlockBytes`/`InsufficientFee`/`PoolRejected`/`panicked at` | 125 或 250 笔在途下协作关闭卡死，或强关/链上原像领取交易超 CKB 体积/cycles/手续费限制被拒 | P0 |
+| `PCR-13` | - [x] `A - B` 单通道（`1,200 CKB`，先推 `400 CKB` 至 `B`）交替锁定 `A->B` 125 笔与 `B->A` 125 笔（合计 250 笔 `1 CKB` 持单）；双方各自发第 126 笔；随后依次重启 `A` 与 `B`（保留数据目录）；恢复后 `A->B` 结 2 取 1、`B->A` 结 1 取 1（非对称净转移 `1 CKB` 至 `B`），再各自补发回 `125 + 125`（预计 1–2 分钟，上限 6 分钟） | 双端各自 `Outbound/Committed == 125`、`Inbound/Committed == 125`、在途各 `125 CKB`；双方第 126 笔均在 `60s` 内 `Failed`、对方发票保持 `Open`、250 笔无损；依次重启 `A`、`B` 后双端 `ChannelReady` 且 250 笔零丢失；非对称结/取与补发后双端恢复 `125 + 125`，`A.local_balance == B.remote_balance == L0 - 1 CKB`，`A.remote_balance == B.local_balance == R0 + 1 CKB` | 单通道双向 250 笔相互抢占槽位、重启后丢笔或双向对称结算掩盖账本偏移 | P0 |
+| `PCR-14` | - [x] 关闭 `B` 自动接受后，由 `A` 发起 `1,000 CKB` `open_channel`（默认上限 125），`B` 显式调用 `accept_channel(funding_amount=500 CKB, max_tlc_number_in_flight=100)`；就绪后 `A->B` 锁 100 笔并测第 101 笔，`B->A` 锁 125 笔并测第 126 笔；随后 `A->B` 结 1 补 1、`B->A` 结 2 补 2（预计 1 分钟，上限 5 分钟） | `A->B` 精确锁定 100 笔（跨旧 90 阈值）且第 101 笔 `Failed`、`B` 发票 `Open`；`B->A` 仍可精确锁定 125 笔且第 126 笔 `Failed`、`A` 发票 `Open`；双向非对称结/补后恢复 `100 / 125` 且 `A.local_balance == L0 + 1 CKB`、`A.remote_balance == R0 - 1 CKB`，通道保持 `ChannelReady` | `max_tlc_number_in_flight` 方向绑定错误（如取双端最小值或反向生效）或 91–124 协商上限仍被提前截断 | P1 |
+| `PCR-15` | - [x] `A - B` 单通道（`1,000 CKB`）锁定 119 笔 `1 CKB` 持单；`A` 发起第 120 笔金额为 `L0 - 119 CKB + 10 CKB`（未满 125 槽但超剩余余额）；随后再发 1 笔 `1 CKB` 持单（预计 1 分钟，上限 4 分钟） | 超余额第 120 笔失败、`B` 该发票 `Open`、前 119 笔 `Committed` 无损且无强关；随后的 `1 CKB` 持单成功锁定至 120 条，双端在途余额 `120 CKB`、`local_balance`/`remote_balance` 不变 | 高在途下的余额不足错误误杀通道或误阻塞后续小额正常付款 | P1 |
+| `PCR-16` | - [x] `A - B - C` 两跳（`ab`/`bc` 各 `1,200 CKB`）：`B` 先向 `C` 锁定 1 笔 `bc_L0 - 150 CKB` 持单（留 `150 CKB` 可用，仅占 1 槽）；`A` 向 `C` 发 `200 CKB` 普通付款触发真实远端余额不足；随后 `A` 向 `C` 发 100 笔 `1 CKB` 持单（跨旧两跳 30 笔阈值）；最后 `C` 取消 `B` 的占资持单后，`A` 未重启再发 `200 CKB`（预计 1–2 分钟，上限 6 分钟） | 首次 `200 CKB` `Failed`（`C` 发票 `Open`）；随后 100 笔 `1 CKB` 持单全部在四视角 `Committed`（真实历史失败叠加 100 笔在途不被误杀）；`B` 占资取消后 `A` 再次 `200 CKB` 仍被历史拒绝且前 100 笔持单无损、通道保持 `ChannelReady` | 真实历史概率降低叠加高在途计数仍触发误剪枝，或 `fail_amount` 历史剪枝被 PR #1886 意外破坏 | P1 |
+| `PCR-17` | - [x] MPP 撞上 125 满槽：(a) `A - B` 单通道（`1,000 CKB`）锁满 125 笔后，`B` 建 `50 CKB` `allow_mpp=True` 发票并由 `A` 发起付款；收敛后 `B` 结算 1 笔 `1 CKB`，`A` 依次发 `1`/`10`/`20 CKB` 普通付款；(b) `A - B` 并行双通道 `ch1` 满 125、`ch2` 空闲时发 `10 CKB` `allow_mpp=True` 付款（预计 1–2 分钟，上限 6 分钟） | (a) `50 CKB` MPP 在 `120s` 内进入 `Failed`（不死循环、不强关、125 笔无损、`B` 发票 `Open`），记录 `failed_error`、`TlcNumberExceedLimit` 二分重探次数及释放 1 槽后 `1`/`10`/`20 CKB` 结果；(b) `10 CKB` MPP 经 `ch2` `Success`、`B` 发票 `Paid`，`ch1` 125 笔持单无损且 `TlcNumberExceedLimit` 增量为 `0` | MPP 在 125 满槽通道上无限二分重探、破坏既有持单，或无法优先绕开满槽通道走空闲备选路 | P1 |
+| `PCR-18` | - [x] 双向与 125 硬上限复合异常：(a) `A - B - C` 两跳（`ab`/`bc` 各 `1,200 CKB` 且各推 `300 CKB` 反向流动性）使用 keep-alive 连接同步并发发 `A->C` 80 笔 + `B->C` 80 笔（合计 160 笔冲击下游 `bc`）及 `C->A` 反向 40 笔；(b) `A - B` 单通道双向锁满 `125 + 125` 后，同步并发 `B` 结 10 取 10、`A` 结 5 取 10（净转移 `5 CKB` 至 `B`）并各自突发 35 笔新付款（共 70 笔），若收敛后 `< 125` 则串行补发探查是否漏槽（预计 2–3 分钟，上限 8 分钟） | 所有并发请求均到达 `fnn`（无 HTTP 429），三端/双端无 `panic`、无强关、`0` 笔卡 `Created`。(a) `bc` 正向 `Committed <= 125`、`C->A` 40 笔全部 `Committed`，四视角 TLC 与余额严格一致；(b) `A->B` 与 `B->A` 均 `<= 125`，双端 `Committed` 集合一致且 `A.local_balance == B.remote_balance == L0 - 5 CKB`，补发验证无槽位泄漏 | 多源并发无协调冲击下游导致突破 125，或 125 满槽边界双向边放边压导致漏槽、死锁或账本错乱 | P1 |
 <!-- TEST-CASES-END -->
 
 ## 测试树
@@ -72,7 +80,8 @@
     - `probability = 0.01` 与 `exponent = 500` 下 `distance_penalty`（约 `2.61e16`）及 `weight + distance_penalty` 逼近 `u128::MAX` 的极限 xUDT 溢出 / `f64` 精度舍入：[not_applicable] — 不符合用例偏好：需构造极端 `u128` 金额与精确低概率，应在 Fiber Rust 单元层验证（对应 SPEC-02）。
     - 累加器 `pending_count.checked_add` 触达 `usize::MAX` 溢出分支与 `wasm32` 32 位构建：[not_applicable] — 不符合用例偏好：真实节点无法创建 `usize::MAX` 笔在途 TLC，应在 Rust 单元层验证（对应 SPEC-02）。
   - 历史概率剪枝阈值（`DEFAULT_MIN_PROBABILITY = 0.01`）保留
-    - `0.009999` 剪枝、`0.01` 保留、低历史概率（如 `0.01~0.5`）叠加高在途计数，以及 `0.0`/负数/`NaN` 边界：[not_applicable] — 不符合用例偏好：公开接口无法稳定注入精确历史概率或 `NaN`，应在 Fiber Rust 单元层验证（对应 SPEC-07）。
+    - 真实远端历史失败（`fail_amount = 200 CKB`）叠加两跳 100 笔 `1 CKB` 在途不被误剪枝，且释放占资后 `200 CKB` 仍被历史拦截：PCR-16 [primary] -> SPEC-01, SPEC-07
+    - `0.009999` 剪枝、`0.01` 保留及 `0.0`/负数/`NaN` 边界：[not_applicable] — 不符合用例偏好：公开接口无法稳定注入精确内部概率值或 `NaN`，应在 Fiber Rust 单元层验证。
   - 多路径在途惩罚分流与费用权衡
     - 并行直连等费通道高在途分流（`95 vs 94`、`95 vs 96` 反向对称、`125 vs 124` 至 250）：PCR-04 [primary] -> SPEC-01, SPEC-03
     - 并行直连通道满槽避让（`125 vs 0` 基线）：PCR-08 [ref] -> SPEC-03
@@ -84,6 +93,11 @@
     - 并行直连通道双满（`125 vs 125`）后第 251 笔终止失败、不振荡死循环：PCR-05 [primary] -> SPEC-05
     - 两跳下游 `B - C` 联合占满 125（`A` 发 60 + `B` 直发 65）时 `A` 第 61 笔失败与远端历史持久化：PCR-06 [primary] -> SPEC-05
     - 四节点菱形下 `bd`/`bc` 双主路满槽自动故障切换至 `A->C->D` 备选路：PCR-10 [ref] -> SPEC-05, SPEC-04
+    - 单通道双向同时打满 `125 + 125 = 250` 笔、各自第 126 笔拒绝、依次双重启与非对称结/补：PCR-13 [primary] -> SPEC-01, SPEC-05, SPEC-06
+    - 协商非对称上限 `100 vs 125`（`A->B` 满 100 拒 101、`B->A` 满 125 拒 126）：PCR-14 [primary] -> SPEC-01, SPEC-05
+    - 余额不足叠加 119 笔高在途（第 120 笔超余额失败且不误杀后续小额付款）：PCR-15 [primary] -> SPEC-05
+    - 单向（150 笔）与双向（150 + 150 = 300 笔）keep-alive 并发突发撞穿 125 硬上限：PCR-11 [primary] -> SPEC-05, SPEC-09
+    - 两跳双源并发（80 + 80 = 160）冲击下游 125 叠加反向 40 笔，及单通道满槽边界双向边放边压：PCR-18 [primary] -> SPEC-05, SPEC-06, SPEC-09
     - 协商 `max_tlc_number_in_flight < 125`（如 `10`）的基础限额拒绝：[not_applicable] — 不符合用例偏好：已有 `test_cases/fiber/devnet/open_channel/test_max_tlc_number_in_flight.py` 覆盖，且 PR #1886 未改动通道限额校验逻辑。
     - 历史失败衰减恢复（约 20.8 分钟 `cannot_send` 翻倍）：[not_applicable] — 不符合用例偏好：受编译期 30 分钟衰减常数约束且为既有历史逻辑，耗时过长不纳入常规回归。
   - 关联入口与运行态计数生命周期
@@ -91,7 +105,8 @@
     - 断连重连与节点重启清零内存态在途计数后，并行满槽/空闲通道改道成功：PCR-08 [primary] -> SPEC-08, SPEC-05
     - 四节点菱形中继与发起端依次重启后的通道恢复、路由与全量清仓 10 视角守恒：PCR-10 [ref] -> SPEC-06, SPEC-08
     - `AddTlcResult` 返回前并发发款的极短异步计数竞态窗口：[not_applicable] — 不符合用例偏好：缺少公开同步屏障，无法稳定复现。
-    - MPP 分片在满槽后的二分降额重探：[unanalysed] — 本批仅审计调用点（`graph.rs:1394-1412` 存在 `binary_find_path_in_range` 缩额重探，受 `max_parts * 3` 约束）；下一步若需覆盖，阅读 `reviews/mpp-payment-recovery.md` 后单开切片。
+    - 满 125 协作关闭与单向 125 / 双向 250 强关链上 commitment tx 与双向原像领取（字节数、cycles、费用）：PCR-12 [primary] -> SPEC-10
+    - MPP 分片撞上 125 满槽（单通道二分重探终止与历史影响 + 并行满槽/空闲通道绕行）：PCR-17 [primary] -> SPEC-05, SPEC-03
     - Trampoline 转发、私有 `hop_hints` 末跳与 `allow_self_payment` 环路在 `> 90` 并发下的组合：[unanalysed] — 本批已确认均经 `find_path` / `eval_and_update`（`allow_self_payment` 末跳回边不计在途惩罚）；下一步若需覆盖，分别基于 `test_cases/fiber/devnet/trampoline_routing/` 与 `send_payment/params/` 展开。
 <!-- TEST-TREE-END -->
 
@@ -151,7 +166,7 @@
 - Observable: 仅在内部图寻路单测中可直接构造精确 `0.009999`/`0.01` 与低概率叠加高在途计数。
 - Basis: [PR #1886](https://github.com/nervosnetwork/fiber/pull/1886)、`crates/fiber-lib/src/fiber/graph.rs` L48、L2225-2237、L2949-2955、`crates/fiber-lib/src/fiber/history.rs` L591-616、L716-731。
 - Source: explicit
-- Testing: not_tested — 不符合本仓库黑盒用例偏好：精确历史概率阈值（0.009999/0.01）、低历史概率叠加高在途计数及 NaN/负数边界无法通过公开黑盒接口稳定注入，应在 Fiber 上游 Rust 单元层验证。
+- Testing: required
 
 ### SPEC-08：关联入口一致性与运行态在途计数的易失性
 - Condition: (1) 通道处于高在途状态（如 100 笔）时调用 `send_payment(dry_run=true)` 或 `build_router`；(2) 并行通道中 `ch1` 已满 125 笔且剩余流动性高于空闲的 `ch2`，发起方执行 `disconnect_peer` + `connect_peer` 或重启节点后发起新付款。
@@ -159,6 +174,22 @@
 - Observable: `dry_run` 与 `build_router` 返回结果、`get_payment` 是否落库、双端 `list_channels`、新付款终态与余额落点，以及节点 `error` 日志中的 `TlcNumberExceedLimit` 次数。
 - Basis: 源码观察 `crates/fiber-lib/src/fiber/payment.rs` L2786-2793、`crates/fiber-lib/src/fiber/graph.rs` L271、L585、L669-704、L2971-3109、`crates/fiber-lib/src/fiber/channel.rs` L5806、L7049、L7107、L7225、`crates/fiber-lib/src/rpc/payment.rs` L340-373、`crates/fiber-lib/src/fiber/network.rs` L6672-6691。
 - Source: observation
+- Testing: required
+
+### SPEC-09：高并发突发与多源竞争下严格遵守单向 125 硬上限且不卡死中间态
+- Condition: 单向（150 笔）、双向（150 + 150 笔）、两跳双源（80 + 80 笔叠加反向 40 笔）或满槽边界交错结算/取消（边放边压）的 `send_payment` 请求通过每节点 `<= 64` 条 HTTP keep-alive 连接并发抵达 `fnn`（注：`rpc/mod.rs:185` 未调用 `ServerConfig::max_connections`，裸连超过 `jsonrpsee` 默认 100 连接会返回 HTTP 429）。
+- Expected: 每个方向的 `Committed` / `Inflight` TLC 数量严格不超过 `125`（且双向互不抢占）；所有已接收请求在 `120s` 内收敛至 `Inflight` 或 `Failed`，无请求永久滞留于 `Created`；节点无 `panic`、不触发强关，双端 `Committed` 集合与余额一致，且满槽边界交错后不发生槽位泄漏。
+- Observable: 并发 HTTP/RPC 返回状态、`get_payment` 收敛分布、双端/三端 `list_channels` 活跃 `Committed` TLC 与余额、节点日志 `panicked at` / `TlcNumberExceedLimit`。
+- Basis: `crates/fiber-lib/src/fiber/channel.rs` L2521、L9126-9170，`crates/fiber-lib/src/rpc/mod.rs` L182-205，Phase 4 负向回归需求。
+- Source: explicit
+- Testing: required
+
+### SPEC-10：满 125（及双向 250）在途下协作关闭与强关链上结算满足 CKB 约束
+- Condition: 单通道锁定 125 笔（单向）或 250 笔（双向 `125 + 125`）`1 CKB` 持单后，发起 `shutdown_channel(force=False)`（随后清完 TLC）或 `shutdown_channel(force=True)`（随后由收款方/双方 `settle_invoice` 揭示原像并推进 2 个 epoch）。
+- Expected: 协作关闭等待持单清空后正常进入 `Closed (COOPERATIVE)` 并按净余额上链守恒；强关的 commitment tx 及后续单向/双向链上 preimage 领取交易（含完整 TLC witness）均能通过 CKB `max_block_bytes` 与 `max_block_cycles` 校验并成功入块，双端日志无体积/cycles/手续费拒绝错误。
+- Observable: `shutdown_channel` 返回与 `list_channels` 状态、CKB `get_transaction(tx_hash, "0x0"/"0x2")` 序列化字节数/witness 字节数/cycles/输出容量、交易追踪链 `get_ln_tx_trace` 及双端节点日志。
+- Basis: Fiber V2 `commitment-lock` 与 watchtower 链上结算契约、`crates/fiber-lib/src/watchtower/actor.rs` L62，Phase 4 负向回归需求。
+- Source: explicit
 - Testing: required
 
 ## Diff → Spec 映射
@@ -185,9 +216,9 @@
   - 距离惩罚权衡阈值（`PCR-07`）按独立公式 `penalty = 1900`、`dp(124) - dp(0) = 1,099,073 - 1,900 = 1,097,173 shannon ≈ 0.01097 CKB` 手工推导，并选取远离阈值的费差（`0.003 CKB` 与 `0.019 CKB`）确保判据稳健。
   - `PCR-04` 通过 `95 vs 94` 与反向 `95 vs 96` 两次对称自动探测排除 `outpoint` 顺序导致的假阳性。
 - 实际入口与观察：
-  - 全部 10 条用例通过真实 `release` 构型 `fnn` 节点的公开 JSON-RPC（`open_channel`、`accept_channel`、`update_channel`、`list_channels`、`graph_channels`、`new_invoice`、`get_invoice`、`settle_invoice`、`cancel_invoice`、`send_payment`、`build_router`、`send_payment_with_router`、`get_payment`、`disconnect_peer`、`connect_peer`）与运维操作（节点重启）驱动。
+  - 全部 18 条用例通过真实 `release` 构型 `fnn` 节点的公开 JSON-RPC（`open_channel`、`accept_channel`、`update_channel`、`list_channels`、`graph_channels`、`new_invoice`、`get_invoice`、`settle_invoice`、`cancel_invoice`、`send_payment`、`build_router`、`send_payment_with_router`、`get_payment`、`disconnect_peer`、`connect_peer`）与运维操作（节点重启）驱动。
   - 实际路由落点通过双端（及中继方）`list_channels` 的活跃 `pending_tlcs`（按 `payment_hash` 与通道 `channel_outpoint` 核对）和余额变化独立证明，不依赖 debug-only `get_payment.routers`；断连重连与重启后的内存路由图同步通过 `build_router` 探测确认（`graph_channels` 读取持久化广播存储，不会在 `disconnect_peer` 后立即移除公开通道）；另辅助检查节点日志中的 `TlcNumberExceedLimit` 以区分“直接避开满槽通道”与“命中满槽后重试改道”。
-  - 自动化用例全部落位于 [test_pending_tlc_path_pruning.py](../../test_cases/fiber/devnet/send_payment/path/test_pending_tlc_path_pruning.py)（已被 `Makefile` 与 `.github/workflows/fiber.yml` 的 `fiber_test_send_payment_params_path` 覆盖），保持既有 [test_max_tlc_number_in_flight.py](../../test_cases/fiber/devnet/open_channel/test_max_tlc_number_in_flight.py) 不变。
+  - 自动化用例全部落位于 [test_pending_tlc_path_pruning.py](../../test_cases/fiber/devnet/send_payment/path/test_pending_tlc_path_pruning.py)（`PCR-01`–`PCR-10`）与 [test_pending_tlc_path_pruning_negative.py](../../test_cases/fiber/devnet/send_payment/path/test_pending_tlc_path_pruning_negative.py)（`PCR-11`–`PCR-18`），均已被 `Makefile` 与 `.github/workflows/fiber.yml` 的 `fiber_test_send_payment_params_path` 覆盖，保持既有 [test_max_tlc_number_in_flight.py](../../test_cases/fiber/devnet/open_channel/test_max_tlc_number_in_flight.py) 不变。
 - 证明边界：
   - 本批用例属于**真实节点黑盒 JSON-RPC 集成层**，证明端到端路由、通道层限额拒绝、双端账本一致性、计数释放及重启/断连恢复行为；不能证明 `>= 500` 指数封顶、`u128` 极值溢出、精确 `0.009999`/`0.01` 概率阈值、`NaN` 边界、多跳内部 `distance` 值或 20.8 分钟衰减曲线，这些项需在 Phase 2 于 Fiber Rust 单元层补证。
   - 若在 `PCR-01`/`PCR-02` 的前置锁定阶段即因 CKB `< v0.209.0` 导致通道公告校验失败或图未同步，属于环境前置未就绪而非 PR #1886 功能失败。
