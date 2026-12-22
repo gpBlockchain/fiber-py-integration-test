@@ -119,9 +119,10 @@ class TestMaxTlcNumberInFlight(FiberTest):
             error = str(exc)
             assert (
                 "TlcNumberExceedLimit" in error
+                or "The tlc number exceed limit of this channel" in error
                 or "TemporaryChannelFailure" in error
                 or "Failed to build route" in error
-            )
+            ), f"Unexpected over-limit send_payment error: {error}"
             over_limit_failed = True
         if not over_limit_failed:
             self.wait_payment_state(
@@ -133,9 +134,10 @@ class TestMaxTlcNumberInFlight(FiberTest):
             failed_error = str(failed_payment.get("failed_error"))
             assert (
                 "TlcNumberExceedLimit" in failed_error
+                or "The tlc number exceed limit of this channel" in failed_error
                 or "TemporaryChannelFailure" in failed_error
                 or "Failed to build route" in failed_error
-            )
+            ), f"Unexpected over-limit failed_error: {failed_error}"
 
         self.fiber1.get_client().shutdown_channel(
             {
