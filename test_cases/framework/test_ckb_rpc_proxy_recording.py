@@ -111,6 +111,130 @@ def test_ckb_rpc_proxy_records_forwarded_single_and_batch_calls_with_cursor():
         proxy.clear_recorded_requests()
         assert proxy.request_cursor() == 0
         assert proxy.recorded_requests() == []
+        assert proxy.exchange_cursor() == 0
+        assert proxy.recorded_exchanges() == []
+    finally:
+        proxy.stop()
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=5)
+
+
+class _MixedResultErrorCkbHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        payload = json.loads(self.rfile.read(length))
+
+        def _respond(item):
+            if item.get("method") == "send_transaction":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": item.get("id", 0),
+                    "error": {
+                        "code": -1111,
+                        "message": "PoolRejectedRBF: conflict with existing tx",
+                    },
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": item.get("id", 0),
+                "result": {"method": item.get("method", "")},
+            }
+
+        if isinstance(payload, list):
+            # Return batch responses in reverse order to verify ID matching.
+            resp = [_respond(item) for item in reversed(payload)]
+        else:
+            resp = _respond(payload)
+        body = json.dumps(resp).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def test_ckb_rpc_proxy_records_upstream_results_and_errors():
+    upstream = http.server.HTTPServer(("127.0.0.1", 0), _MixedResultErrorCkbHandler)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    proxy = CkbRpcProxy(f"http://127.0.0.1:{upstream.server_address[1]}")
+    proxy.start()
+    try:
+        assert proxy.exchange_cursor() == 0
+        _post_json(
+            proxy.url,
+            {"jsonrpc": "2.0", "id": 10, "method": "get_tip_header", "params": []},
+        )
+        cursor = proxy.exchange_cursor()
+        assert cursor == 1
+
+        _post_json(
+            proxy.url,
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "send_transaction",
+                "params": [{"version": "0x0"}, "passthrough"],
+            },
+        )
+        _post_json(
+            proxy.url,
+            [
+                {"jsonrpc": "2.0", "id": 12, "method": "get_live_cell", "params": []},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "send_transaction",
+                    "params": [{"version": "0x1"}, "passthrough"],
+                },
+            ],
+        )
+
+        send_exchanges = proxy.recorded_exchanges(
+            since=cursor, method="send_transaction"
+        )
+        assert send_exchanges == [
+            {
+                "method": "send_transaction",
+                "params": [{"version": "0x0"}, "passthrough"],
+                "result": None,
+                "error": {
+                    "code": -1111,
+                    "message": "PoolRejectedRBF: conflict with existing tx",
+                },
+            },
+            {
+                "method": "send_transaction",
+                "params": [{"version": "0x1"}, "passthrough"],
+                "result": None,
+                "error": {
+                    "code": -1111,
+                    "message": "PoolRejectedRBF: conflict with existing tx",
+                },
+            },
+        ]
+
+        live_exchanges = proxy.recorded_exchanges(since=cursor, method="get_live_cell")
+        assert live_exchanges == [
+            {
+                "method": "get_live_cell",
+                "params": [],
+                "result": {"method": "get_live_cell"},
+                "error": None,
+            }
+        ]
+
+        # Returned copies must not alias internal proxy state.
+        send_exchanges[0]["error"]["code"] = 0
+        assert (
+            proxy.recorded_exchanges(since=cursor, method="send_transaction")[0][
+                "error"
+            ]["code"]
+            == -1111
+        )
     finally:
         proxy.stop()
         upstream.shutdown()

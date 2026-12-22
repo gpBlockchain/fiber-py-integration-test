@@ -55,6 +55,7 @@ class CkbRpcProxy:
         self._auto_block_method = None
         self._auto_blocked = False
         self._recorded_requests = []
+        self._recorded_exchanges = []
         self._lock = threading.Lock()
 
     def request_cursor(self) -> int:
@@ -72,10 +73,26 @@ class CkbRpcProxy:
                 entries = [entry for entry in entries if entry["method"] == method]
             return copy.deepcopy(entries)
 
+    def exchange_cursor(self) -> int:
+        """Return the current count of recorded forwarded JSON-RPC exchanges."""
+        with self._lock:
+            return len(self._recorded_exchanges)
+
+    def recorded_exchanges(
+        self, *, since: int = 0, method: str | None = None
+    ) -> list[dict]:
+        """Return deep-copied recorded forwarded JSON-RPC request/response pairs."""
+        with self._lock:
+            entries = self._recorded_exchanges[since:]
+            if method is not None:
+                entries = [entry for entry in entries if entry["method"] == method]
+            return copy.deepcopy(entries)
+
     def clear_recorded_requests(self):
-        """Clear all recorded forwarded JSON-RPC calls."""
+        """Clear all recorded forwarded JSON-RPC calls and exchanges."""
         with self._lock:
             self._recorded_requests.clear()
+            self._recorded_exchanges.clear()
 
     def reject_next(self, n: int):
         """Make the next *n* requests get an immediate connection reset.
@@ -223,6 +240,52 @@ class CkbRpcProxy:
                         return first.get("method", ""), first.get("id", 0), calls
                 return "", 0, []
 
+            @staticmethod
+            def _build_exchange_records(body, resp_body):
+                """Pair forwarded JSON-RPC requests with upstream responses."""
+                try:
+                    req_payload = json.loads(body)
+                    resp_payload = json.loads(resp_body)
+                except Exception:
+                    return []
+                if isinstance(req_payload, dict):
+                    resp_dict = resp_payload if isinstance(resp_payload, dict) else {}
+                    return [
+                        {
+                            "method": req_payload.get("method", ""),
+                            "params": req_payload.get("params", []),
+                            "result": resp_dict.get("result"),
+                            "error": resp_dict.get("error"),
+                        }
+                    ]
+                if isinstance(req_payload, list):
+                    req_items = [item for item in req_payload if isinstance(item, dict)]
+                    resp_list = (
+                        [item for item in resp_payload if isinstance(item, dict)]
+                        if isinstance(resp_payload, list)
+                        else []
+                    )
+                    resp_by_id = {
+                        item.get("id"): item for item in resp_list if "id" in item
+                    }
+                    exchanges = []
+                    for idx, req_item in enumerate(req_items):
+                        resp_item = resp_by_id.get(req_item.get("id"))
+                        if resp_item is None and idx < len(resp_list):
+                            resp_item = resp_list[idx]
+                        if resp_item is None:
+                            resp_item = {}
+                        exchanges.append(
+                            {
+                                "method": req_item.get("method", ""),
+                                "params": req_item.get("params", []),
+                                "result": resp_item.get("result"),
+                                "error": resp_item.get("error"),
+                            }
+                        )
+                    return exchanges
+                return []
+
             def do_POST(self):
                 # --- Pre-body check: reject_next (no need to read body) ---
                 with proxy_ref._lock:
@@ -324,6 +387,10 @@ class CkbRpcProxy:
                     )
                     with urllib.request.urlopen(req, timeout=30) as resp:
                         resp_body = resp.read()
+                        exchanges = self._build_exchange_records(body, resp_body)
+                        if exchanges:
+                            with proxy_ref._lock:
+                                proxy_ref._recorded_exchanges.extend(exchanges)
                         self.send_response(resp.status)
                         self.send_header("Content-Type", "application/json")
                         self.end_headers()
