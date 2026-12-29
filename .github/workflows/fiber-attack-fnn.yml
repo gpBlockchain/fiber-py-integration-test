@@ -152,6 +152,7 @@ jobs:
             -m requires_attack_fnn \
             --ignore=test_cases/fiber/devnet/security/test_announce_wait_prev_ack_onchain_panic.py \
             --ignore=test_cases/fiber/devnet/security/test_stale_commitment_raa_pending_tlc_stuck.py \
+            --ignore=test_cases/fiber/devnet/security/test_funding_reject_duplicate_peer_entries.py \
             test_cases/fiber/devnet/security \
             test_cases/fiber/devnet/compatibility \
             2>&1 | tee attack-fnn-artifacts/pytest.log
@@ -235,7 +236,7 @@ jobs:
 
           cat download/fiber/provenance-v0.11.0.env
 
-      - name: Run tests marked requires_attack_fnn_v011
+      - name: Run duplicate-funding tests marked requires_attack_fnn
         run: |
           set -euo pipefail
           mkdir -p attack-fnn-v011-artifacts
@@ -245,8 +246,8 @@ jobs:
             --strict-markers \
             -vv -s --tb=short \
             --junitxml=attack-fnn-v011-artifacts/junit.xml \
-            -m requires_attack_fnn_v011 \
-            test_cases/fiber/devnet/security \
+            -m requires_attack_fnn \
+            test_cases/fiber/devnet/security/test_funding_reject_duplicate_peer_entries.py \
             2>&1 | tee attack-fnn-v011-artifacts/pytest.log
 
       - name: Publish v0.11.0 source provenance

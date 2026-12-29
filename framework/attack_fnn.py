@@ -33,25 +33,23 @@ V1_PREFIX_CLAIM_ENV = {ALLOW_FULL_HASH_MISMATCH_ENV: "1"}
 TRAMPOLINE_INNER_SHA256_ENV = {TRAMPOLINE_INNER_HASH_ALGORITHM_ENV: "sha256"}
 
 
+def _executable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def requires_attack_fnn(test_item):
-    """Select attack-FNN CI tests and skip when the full-hash build is absent."""
+    """Select attack-FNN CI tests and skip when the required attack build is absent.
+
+    Most attack tests use the full-payment-hash build. The duplicate-funding
+    regressions start the v0.11.0 p2p-tap build, which is the one that can send
+    TxUpdate, so their skip checks that binary instead.
+    """
     test_item = pytest.mark.requires_attack_fnn(test_item)
-    return pytest.mark.skipif(
-        not (
-            os.path.isfile(ATTACK_FULL_HASH_FNN)
-            and os.access(ATTACK_FULL_HASH_FNN, os.X_OK)
-        ),
-        reason=f"executable full-hash attack fnn not found at {ATTACK_FULL_HASH_FNN}",
-    )(test_item)
-
-
-def requires_attack_fnn_v011(test_item):
-    """Select v0.11.0 V2 attack-FNN CI tests and skip when the V2 build is absent."""
-    test_item = pytest.mark.requires_attack_fnn_v011(test_item)
-    return pytest.mark.skipif(
-        not (
-            os.path.isfile(ATTACK_P2P_V011_FNN)
-            and os.access(ATTACK_P2P_V011_FNN, os.X_OK)
-        ),
-        reason=f"executable v0.11.0 p2p-tap attack fnn not found at {ATTACK_P2P_V011_FNN}",
-    )(test_item)
+    module = getattr(test_item, "__module__", "") or ""
+    if module.rsplit(".", 1)[-1] == "test_funding_reject_duplicate_peer_entries":
+        binary = ATTACK_P2P_V011_FNN
+        reason = f"executable v0.11.0 p2p-tap attack fnn not found at {binary}"
+    else:
+        binary = ATTACK_FULL_HASH_FNN
+        reason = f"executable full-hash attack fnn not found at {binary}"
+    return pytest.mark.skipif(not _executable(binary), reason=reason)(test_item)

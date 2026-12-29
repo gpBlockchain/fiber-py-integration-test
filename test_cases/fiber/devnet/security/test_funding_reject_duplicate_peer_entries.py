@@ -13,7 +13,7 @@ import re
 import struct
 import time
 
-from framework.attack_fnn import requires_attack_fnn_v011
+from framework.attack_fnn import requires_attack_fnn
 from framework.basic_fiber import FiberTest, XUDT_TX_HASH
 from framework.ckb_rpc_proxy import CkbRpcProxy
 from framework.fiber_rpc import FiberRPCClient
@@ -165,7 +165,7 @@ def _adjust_change_for_added_bytes(
     return tx
 
 
-@requires_attack_fnn_v011
+@requires_attack_fnn
 class TestFundingRejectDuplicatePeerEntries(FiberTest):
     """Black-box regressions for Fiber PR #1850 using unmodified stock victim + p2p-tap-v0.11.0."""
 
