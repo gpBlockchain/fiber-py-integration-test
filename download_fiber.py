@@ -22,6 +22,7 @@ versions = [
     "0.10.1",
     "0.11.0-rc1",
     "0.11.0-rc2",
+    "0.11.0-rc3",
 ]
 
 DOWNLOAD_DIR = "download/fiber"

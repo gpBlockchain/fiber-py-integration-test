@@ -14,7 +14,7 @@ on:
         default: "https://github.com/nervosnetwork/fiber.git"
       GitBranch:
         description: "Fiber branch or tag for a custom testnet build"
-        default: "v0.11.0-rc2"
+        default: "v0.11.0-rc3"
       BuildFIBER:
         description: "Build the testnet binary from the selected source"
         type: boolean
@@ -63,11 +63,11 @@ jobs:
       - name: Prepare fiber binaries
         env:
           GitUrl: ${{ inputs.GitUrl || 'https://github.com/nervosnetwork/fiber.git' }}
-          GitBranch: ${{ inputs.GitBranch || 'v0.11.0-rc2' }}
+          GitBranch: ${{ inputs.GitBranch || 'v0.11.0-rc3' }}
           BuildFIBER: ${{ inputs.BuildFIBER || 'false' }}
         run: |
           set -euo pipefail
-          python3 -m download_fiber --version "$FIBER_SYNC_STATE_MAINNET_VERSION" --version 0.11.0-rc2
+          python3 -m download_fiber --version "$FIBER_SYNC_STATE_MAINNET_VERSION" --version 0.11.0-rc3
           if [ "$BuildFIBER" = "true" ]; then
             bash develop_fiber.sh
           fi
