@@ -12,7 +12,7 @@ fiber:
     - {{ addr }}
   {% endfor %}
   {% endif %}
-  gossip_store_maintenance_interval_ms: 1000
+  gossip_store_maintenance_interval_ms: {{ fiber_gossip_store_maintenance_interval_ms | default(1000) }}
   gossip_network_maintenance_interval_ms: 1000
   {% if fiber_gossip_network_num_targeted_active_syncing_peers is defined %}
   gossip_network_num_targeted_active_syncing_peers: {{ fiber_gossip_network_num_targeted_active_syncing_peers }}

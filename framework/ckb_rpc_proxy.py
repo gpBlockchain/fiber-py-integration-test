@@ -20,6 +20,7 @@ import json
 import socket
 import struct
 import threading
+import time
 import urllib.request
 import logging
 
@@ -56,7 +57,10 @@ class CkbRpcProxy:
         self._auto_blocked = False
         self._recorded_requests = []
         self._recorded_exchanges = []
+        self._calls = []
+        self._method_handlers = {}
         self._lock = threading.Lock()
+        self._call_cond = threading.Condition(self._lock)
 
     def request_cursor(self) -> int:
         """Return the current count of recorded forwarded JSON-RPC calls."""
@@ -136,6 +140,63 @@ class CkbRpcProxy:
         with self._lock:
             self._method_errors.clear()
         logger.info("CKB RPC proxy unblocked all methods")
+
+    def set_method_handler(self, method: str, handler):
+        """Register a parameter-aware handler for a JSON-RPC method.
+
+        ``handler(params)`` is invoked under the proxy lock and may return:
+        - ``None`` to forward the request normally to upstream CKB;
+        - ``("error", code, message)`` to return a JSON-RPC error object;
+        - ``("result", value)`` to return a synthetic JSON-RPC result object.
+        """
+        with self._lock:
+            self._method_handlers[method] = handler
+        logger.info("CKB RPC proxy registered handler for method '%s'", method)
+
+    def clear_method_handlers(self):
+        """Remove all custom JSON-RPC method handlers."""
+        with self._lock:
+            self._method_handlers.clear()
+        logger.info("CKB RPC proxy cleared custom method handlers")
+
+    def _record_call(self, method: str, params, action: str):
+        with self._lock:
+            self._calls.append(
+                {
+                    "method": method,
+                    "params": copy.deepcopy(params),
+                    "action": action,
+                }
+            )
+            self._call_cond.notify_all()
+
+    def get_calls(self, method: str | None = None, *, predicate=None) -> list[dict]:
+        """Return a deep-copied snapshot of recorded JSON-RPC calls."""
+        with self._lock:
+            calls = list(self._calls)
+        if method is not None:
+            calls = [call for call in calls if call["method"] == method]
+        if predicate is not None:
+            calls = [call for call in calls if predicate(call)]
+        return copy.deepcopy(calls)
+
+    def clear_calls(self):
+        """Clear all recorded JSON-RPC call history."""
+        with self._lock:
+            self._calls.clear()
+
+    def wait_for_call(self, predicate, timeout: float = 30.0) -> dict | None:
+        """Wait until any recorded call satisfies ``predicate(call)``."""
+        deadline = time.monotonic() + timeout
+        with self._call_cond:
+            while True:
+                for call in self._calls:
+                    if predicate(call):
+                        return copy.deepcopy(call)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._call_cond.wait(timeout=remaining)
 
     def block_after(self, n: int):
         """Allow exactly *n* more requests through, then auto-block.
@@ -326,31 +387,66 @@ class CkbRpcProxy:
                         return
 
                 # --- Method errors: return JSON-RPC error for specific methods ---
+                first_params = rpc_calls[0]["params"] if rpc_calls else []
                 with proxy_ref._lock:
                     method_error = proxy_ref._method_errors.get(method)
-                    if method_error is not None:
-                        code, message = method_error
-                        logger.info(
-                            "CKB RPC proxy BLOCKING method '%s' with error %s: %s",
-                            method,
-                            code,
-                            message,
-                        )
-                        err_body = json.dumps(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": code,
-                                    "message": message,
-                                },
-                            }
-                        ).encode()
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/json")
-                        self.end_headers()
-                        self.wfile.write(err_body)
-                        return
+                if method_error is not None:
+                    code, message = method_error
+                    logger.info(
+                        "CKB RPC proxy BLOCKING method '%s' with error %s: %s",
+                        method,
+                        code,
+                        message,
+                    )
+                    proxy_ref._record_call(method, first_params, "method_error")
+                    err_body = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": code,
+                                "message": message,
+                            },
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
+
+                # --- Custom method handlers (parameter-aware errors/results) ---
+                handler_decision = None
+                with proxy_ref._lock:
+                    handler = proxy_ref._method_handlers.get(method)
+                    if handler is not None:
+                        handler_decision = handler(first_params)
+                if handler_decision is not None:
+                    kind = handler_decision[0]
+                    if kind == "error":
+                        _, code, message = handler_decision
+                        proxy_ref._record_call(method, first_params, "custom_error")
+                        resp_payload = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": code, "message": message},
+                        }
+                    elif kind == "result":
+                        _, result_value = handler_decision
+                        proxy_ref._record_call(method, first_params, "custom_result")
+                        resp_payload = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result_value,
+                        }
+                    else:
+                        raise ValueError(f"unsupported handler decision: {kind!r}")
+                    resp_bytes = json.dumps(resp_payload).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(resp_bytes)
+                    return
 
                 # --- block_after: RST after N forwarded requests ---
                 with proxy_ref._lock:
@@ -375,6 +471,15 @@ class CkbRpcProxy:
                     proxy_ref._forwarded_total += 1
                     _cnt = proxy_ref._forwarded_total
                     proxy_ref._recorded_requests.extend(rpc_calls)
+                    for item in rpc_calls:
+                        proxy_ref._calls.append(
+                            {
+                                "method": item["method"],
+                                "params": copy.deepcopy(item["params"]),
+                                "action": "forwarded",
+                            }
+                        )
+                    proxy_ref._call_cond.notify_all()
 
                 logger.info("CKB RPC proxy forwarding #%d: %s", _cnt, method or "?")
 
