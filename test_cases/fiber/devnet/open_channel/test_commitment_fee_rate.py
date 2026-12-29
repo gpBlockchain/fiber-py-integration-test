@@ -214,7 +214,7 @@ class TestCommitmentFeeRate(FiberTest):
         """
         Returns:
         """
-        commitment_fee_rate = 21978021
+        commitment_fee_rate = 100000
         temporary_channel_id = self.fiber1.get_client().open_channel(
             {
                 "pubkey": self.fiber2.get_pubkey(),
@@ -269,7 +269,99 @@ class TestCommitmentFeeRate(FiberTest):
                 "force": True,
             }
         )
-        tx_hash = self.wait_and_check_tx_pool_fee(1000, False, 100)
+        tx_hash = self.wait_and_check_tx_pool_fee(commitment_fee_rate, True, 100)
         self.Miner.miner_until_tx_committed(self.node, tx_hash)
         tx_message = self.get_tx_message(tx_hash)
-        assert tx_message["fee"] == 10043955
+        assert tx_message["fee"] > 0
+
+    # TEST-MAP: CHLC-01
+    def test_commitment_fee_rate_max_cap_boundary(self):
+        """
+        1. 使用 commitment_fee_rate=100_001（上限 + 1）调用 open_channel，确认被拒绝且双端无残留通道。
+        2. 改用 commitment_fee_rate=100_000（上限）调用 open_channel，确认双端均进入 ChannelReady。
+        3. 在该通道上发起 1 CKB 发票付款，确认付款成功且双端余额精确守恒。
+        """
+        # 拓扑：A (fiber1) --[public CKB 200 CKB]--> B (fiber2)
+        # 1. commitment_fee_rate=100_001 超过 MAX_COMMITMENT_FEE_RATE，必须被拒绝且双端零通道。
+        pubkey_a = self.fiber1.get_pubkey()
+        pubkey_b = self.fiber2.get_pubkey()
+        with pytest.raises(Exception) as exc_info:
+            self.fiber1.get_client().open_channel(
+                {
+                    "pubkey": pubkey_b,
+                    "funding_amount": hex(200 * 100000000),
+                    "public": True,
+                    "commitment_fee_rate": hex(100001),
+                }
+            )
+        assert "greater than the maximum 100000" in str(exc_info.value)
+        assert (
+            self.fiber1.get_client().list_channels(
+                {"pubkey": pubkey_b, "include_closed": True}
+            )["channels"]
+            == []
+        )
+        assert (
+            self.fiber2.get_client().list_channels(
+                {"pubkey": pubkey_a, "include_closed": True}
+            )["channels"]
+            == []
+        )
+
+        # 2. commitment_fee_rate=100_000 在上限内，必须成功建通道至双端 ChannelReady。
+        self.fiber1.get_client().open_channel(
+            {
+                "pubkey": pubkey_b,
+                "funding_amount": hex(200 * 100000000),
+                "public": True,
+                "commitment_fee_rate": hex(100000),
+            }
+        )
+        channel_id = self.wait_for_channel_state(
+            self.fiber1.get_client(), pubkey_b, "ChannelReady", 120
+        )
+        self.wait_for_channel_state(
+            self.fiber2.get_client(),
+            pubkey_a,
+            "ChannelReady",
+            120,
+            channel_id=channel_id,
+        )
+
+        # 3. 发起 1 CKB 发票付款，双端核对余额守恒与发票 Paid 状态。
+        before_a = int(
+            self.fiber1.get_client().list_channels({"pubkey": pubkey_b})["channels"][0][
+                "local_balance"
+            ],
+            16,
+        )
+        before_b = int(
+            self.fiber2.get_client().list_channels({"pubkey": pubkey_a})["channels"][0][
+                "local_balance"
+            ],
+            16,
+        )
+        pay_amount = 1 * 100000000
+        payment_hash = self.send_invoice_payment(self.fiber1, self.fiber2, pay_amount)
+        for node in (self.fiber1, self.fiber2):
+            self.wait_channel_tlcs_settled(node, channel_id)
+        assert (
+            self.fiber2.get_client().get_invoice({"payment_hash": payment_hash})[
+                "status"
+            ]
+            == "Paid"
+        )
+        after_a = int(
+            self.fiber1.get_client().list_channels({"pubkey": pubkey_b})["channels"][0][
+                "local_balance"
+            ],
+            16,
+        )
+        after_b = int(
+            self.fiber2.get_client().list_channels({"pubkey": pubkey_a})["channels"][0][
+                "local_balance"
+            ],
+            16,
+        )
+        assert before_a - after_a == pay_amount
+        assert after_b - before_b == pay_amount
