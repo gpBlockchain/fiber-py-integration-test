@@ -250,6 +250,39 @@ class FnnCli:
             ["invoice", "get_invoice", "--payment-hash", payment_hash]
         )
 
+    def list_invoices(
+        self,
+        statuses=None,
+        created_at_start=None,
+        created_at_end=None,
+        limit=None,
+        after=None,
+        tenant_id=None,
+    ):
+        args = ["invoice", "list_invoices"]
+        if statuses is not None:
+            args.extend(
+                [
+                    "--statuses",
+                    (
+                        json.dumps(statuses)
+                        if isinstance(statuses, list)
+                        else str(statuses)
+                    ),
+                ]
+            )
+        if created_at_start is not None:
+            args.extend(["--created-at-start", str(created_at_start)])
+        if created_at_end is not None:
+            args.extend(["--created-at-end", str(created_at_end)])
+        if limit is not None:
+            args.extend(["--limit", str(limit)])
+        if after is not None:
+            args.extend(["--after", after])
+        if tenant_id is not None:
+            args.extend(["--tenant-id", tenant_id])
+        return self._run_json(args)
+
     def cancel_invoice(self, payment_hash):
         return self._run_json(
             ["invoice", "cancel_invoice", "--payment-hash", payment_hash]

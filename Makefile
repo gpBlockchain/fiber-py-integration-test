@@ -66,6 +66,7 @@ fiber_test_cases := \
 	test_cases/fiber/devnet/graph_channels \
 	test_cases/fiber/devnet/graph_nodes \
 	test_cases/fiber/devnet/list_channels \
+	test_cases/fiber/devnet/list_invoices \
 	test_cases/fiber/devnet/new_invoice \
 	test_cases/fiber/devnet/send_payment \
 	test_cases/fiber/devnet/send_payment_with_router \

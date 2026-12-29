@@ -170,6 +170,9 @@ class FiberRPCClient:
         """
         return self.call("get_invoice", [param])
 
+    def list_invoices(self, param={}):
+        return self.call("list_invoices", [param])
+
     def disconnect_peer(self, param):
         return self.call("disconnect_peer", [param])
 

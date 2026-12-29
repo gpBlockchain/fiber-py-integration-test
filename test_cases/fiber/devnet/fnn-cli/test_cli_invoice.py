@@ -128,3 +128,100 @@ class TestCliInvoice(SharedFiberTest):
         assert (
             expiry_found
         ), f"Expiry attribute should be present in parsed invoice, got attrs: {attrs}"
+
+    # TEST-MAP: INV-LIST-09
+    def test_list_invoices_via_cli(self):
+        """
+        1. 在独立时间窗口内通过 fiber2 创建 3 张发票（2 张 Open、1 张 Cancelled）。
+        2. 通过 fnn-cli invoice list_invoices 执行无过滤、组合状态与时间区间及 --limit/--after 分页查询，并与 JSON-RPC 结果逐页比对。
+        3. 通过 fnn-cli 提交 --limit 0、--statuses [] 与 --limit 0x2 非法参数，确认均以非零退出码拒绝。
+        """
+        # 1. 留出独立时间间隔后创建 3 张发票，取消其中 1 张以构造多状态过滤输入。
+        time.sleep(0.05)
+        cli2 = FnnCli(f"http://127.0.0.1:{self.fiber2.rpc_port}")
+        rpc2 = self.fiber2.get_client()
+
+        created = []
+        for idx in range(3):
+            inv = rpc2.new_invoice(
+                {
+                    "amount": hex((idx + 1) * 100000000),
+                    "currency": "Fibd",
+                    "description": f"cli list_invoices {idx}",
+                    "expiry": hex(3600),
+                    "payment_preimage": self.generate_random_preimage(),
+                    "hash_algorithm": "sha256",
+                }
+            )
+            created.append(
+                (
+                    inv["invoice"]["data"]["payment_hash"],
+                    int(inv["invoice"]["data"]["timestamp"], 16),
+                )
+            )
+        win_start = min(ts for _, ts in created)
+        win_end = max(ts for _, ts in created)
+        time.sleep(0.05)
+
+        cancelled_hash = created[2][0]
+        open_hashes = sorted([created[0][0], created[1][0]])
+        rpc2.cancel_invoice({"payment_hash": cancelled_hash})
+        self.wait_invoice_state(self.fiber2, cancelled_hash, "Cancelled", 30, 1)
+
+        # 2. 通过 fnn-cli 验证无过滤、组合筛选与 --limit 1 / --after 翻页，并与 JSON-RPC 对照。
+        cli_all = cli2.list_invoices(limit=500)
+        cli_all_hashes = {
+            i["invoice"]["data"]["payment_hash"] for i in cli_all["invoices"]
+        }
+        assert {h for h, _ in created}.issubset(cli_all_hashes)
+
+        page1 = cli2.list_invoices(
+            statuses=["Open"],
+            created_at_start=win_start,
+            created_at_end=win_end,
+            limit=1,
+        )
+        rpc_page1 = rpc2.list_invoices(
+            {
+                "statuses": ["Open"],
+                "created_at_start": hex(win_start),
+                "created_at_end": hex(win_end),
+                "limit": "0x1",
+            }
+        )
+        assert page1 == rpc_page1
+        assert [i["invoice"]["data"]["payment_hash"] for i in page1["invoices"]] == [
+            open_hashes[0]
+        ]
+        assert page1["last_cursor"] == open_hashes[0]
+
+        page2 = cli2.list_invoices(
+            statuses=["Open"],
+            created_at_start=win_start,
+            created_at_end=win_end,
+            limit=1,
+            after=page1["last_cursor"],
+        )
+        assert [i["invoice"]["data"]["payment_hash"] for i in page2["invoices"]] == [
+            open_hashes[1]
+        ]
+        assert page2["last_cursor"] == open_hashes[1]
+
+        page3 = cli2.list_invoices(
+            statuses=["Open"],
+            created_at_start=win_start,
+            created_at_end=win_end,
+            limit=1,
+            after=page2["last_cursor"],
+        )
+        assert page3 == {"invoices": [], "last_cursor": None}
+
+        # 3. 负向 CLI 参数（limit=0、statuses=[]、十六进制 limit=0x2）均须失败报错。
+        for bad_kwargs, expected_substr in (
+            ({"limit": 0}, "limit must be positive"),
+            ({"statuses": []}, "statuses must not be empty"),
+            ({"limit": "0x2"}, "Invalid limit"),
+        ):
+            with pytest.raises(Exception) as exc_info:
+                cli2.list_invoices(**bad_kwargs)
+            assert expected_substr in str(exc_info.value), exc_info.value
