@@ -88,14 +88,6 @@ class FiberConfigPath(Enum):
         "download/fiber/attack-full-payment-hash/fnn",
     )
 
-    # V2-only p2p-tap debug RPCs built on the v0.11.0 / develop baseline
-    # (supports TxUpdate / TxAbort capture & injection without breaking
-    # the v0.10.0 full-payment-hash attack build).
-    ATTACK_P2P_V011_DEV = (
-        "/source/fiber/dev_config_3.yml.j2",
-        "download/fiber/attack-p2p-v0.11.0/fnn",
-    )
-
     CURRENT_MAINNET = (
         "/source/template/fiber/mainnet_config_3.yml.j2",
         "download/fiber/current/fnn",

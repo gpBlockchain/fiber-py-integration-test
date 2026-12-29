@@ -214,7 +214,7 @@ jobs:
           STOCK_FIBER_REF: ${{ inputs.v011_stock_fiber_ref || 'develop' }}
           ATTACK_FIBER_REPOSITORY: ${{ inputs.attack_fiber_repository || 'https://github.com/gpBlockchain/fiber.git' }}
           ATTACK_FIBER_REF: ${{ inputs.v011_attack_fiber_ref || 'p2p-tap-v0.11.0' }}
-          ATTACK_DESTINATION: ${{ github.workspace }}/download/fiber/attack-p2p-v0.11.0/fnn
+          ATTACK_DESTINATION: ${{ github.workspace }}/download/fiber/attack-full-payment-hash/fnn
           PROVENANCE_FILE: ${{ github.workspace }}/download/fiber/provenance-v0.11.0.env
         run: ./scripts/build_attack_fnn.sh --v011
 
@@ -222,17 +222,17 @@ jobs:
         run: |
           set -euo pipefail
           test -x download/fiber/current/fnn
-          test -x download/fiber/attack-p2p-v0.11.0/fnn
+          test -x download/fiber/attack-full-payment-hash/fnn
           test -s download/fiber/provenance-v0.11.0.env
 
           if grep -aFq set_fiber_message_intercept download/fiber/current/fnn; then
             echo "stock FNN unexpectedly exposes attack RPCs" >&2
             exit 1
           fi
-          grep -aFq set_fiber_message_intercept download/fiber/attack-p2p-v0.11.0/fnn
-          grep -aFq send_raw_channel_message download/fiber/attack-p2p-v0.11.0/fnn
-          grep -aFq tx_update download/fiber/attack-p2p-v0.11.0/fnn
-          grep -aFq abort_message download/fiber/attack-p2p-v0.11.0/fnn
+          grep -aFq set_fiber_message_intercept download/fiber/attack-full-payment-hash/fnn
+          grep -aFq send_raw_channel_message download/fiber/attack-full-payment-hash/fnn
+          grep -aFq tx_update download/fiber/attack-full-payment-hash/fnn
+          grep -aFq abort_message download/fiber/attack-full-payment-hash/fnn
 
           cat download/fiber/provenance-v0.11.0.env
 

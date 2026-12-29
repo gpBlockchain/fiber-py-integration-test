@@ -13,13 +13,6 @@ ATTACK_FULL_HASH_FNN = os.path.join(
     get_project_root(), "download/fiber/attack-full-payment-hash/fnn"
 )
 
-# V2-only p2p-tap debug RPCs built on the v0.11.0 / develop baseline
-# (supports TxUpdate / TxAbort capture & raw injection without altering the
-# v0.10.0 full-payment-hash attack binary).
-ATTACK_P2P_V011_FNN = os.path.join(
-    get_project_root(), "download/fiber/attack-p2p-v0.11.0/fnn"
-)
-
 # Counterparty switches read by that build at start / settlement time.
 DISABLE_FULL_HASH_FEATURE_ENV = "FIBER_TEST_DISABLE_FULL_HASH_FEATURE"
 ALLOW_FULL_HASH_MISMATCH_ENV = "FIBER_TEST_ALLOW_FULL_HASH_MISMATCH"
@@ -33,23 +26,13 @@ V1_PREFIX_CLAIM_ENV = {ALLOW_FULL_HASH_MISMATCH_ENV: "1"}
 TRAMPOLINE_INNER_SHA256_ENV = {TRAMPOLINE_INNER_HASH_ALGORITHM_ENV: "sha256"}
 
 
-def _executable(path):
-    return os.path.isfile(path) and os.access(path, os.X_OK)
-
-
 def requires_attack_fnn(test_item):
-    """Select attack-FNN CI tests and skip when the required attack build is absent.
-
-    Most attack tests use the full-payment-hash build. The duplicate-funding
-    regressions start the v0.11.0 p2p-tap build, which is the one that can send
-    TxUpdate, so their skip checks that binary instead.
-    """
+    """Select attack-FNN CI tests and skip when the attack build is absent."""
     test_item = pytest.mark.requires_attack_fnn(test_item)
-    module = getattr(test_item, "__module__", "") or ""
-    if module.rsplit(".", 1)[-1] == "test_funding_reject_duplicate_peer_entries":
-        binary = ATTACK_P2P_V011_FNN
-        reason = f"executable v0.11.0 p2p-tap attack fnn not found at {binary}"
-    else:
-        binary = ATTACK_FULL_HASH_FNN
-        reason = f"executable full-hash attack fnn not found at {binary}"
-    return pytest.mark.skipif(not _executable(binary), reason=reason)(test_item)
+    return pytest.mark.skipif(
+        not (
+            os.path.isfile(ATTACK_FULL_HASH_FNN)
+            and os.access(ATTACK_FULL_HASH_FNN, os.X_OK)
+        ),
+        reason=f"executable full-hash attack fnn not found at {ATTACK_FULL_HASH_FNN}",
+    )(test_item)

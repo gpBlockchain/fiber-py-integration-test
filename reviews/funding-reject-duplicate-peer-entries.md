@@ -8,11 +8,11 @@
 - **能测到什么**：按项目黑盒回归边界，以未修改的正式节点作为受害方（配合独占的只读 CKB RPC 代理按目标输入记录链上查询与广播请求），以扩展后的恶意对端工具经公开 P2P 协议发送构造后的出资更新消息，可端到端覆盖重复 CKB 输入、重复 UDT 输入双算拦截、双边出资复用受害方本地输入与进程内预留释放、重复脚本依赖、重复区块头依赖，以及同链上单元不同依赖类型的正向边界对照，并在受害方与对端分别独立核对结果。既有正常单/双边 CKB/UDT 开通、外部出资原始交易防篡改以及双节点共用出资密钥触发锁冲突的回归已由现有套件覆盖，本批复用不重复造用例。
 - **测不到的**：校验置于不同内部执行器所带来的微秒级本地队列开销差异，不符合用例偏好（无外部可观察的稳定黑盒判据）。此外，同一笔交易同时将某个单元既作输入又作依赖不属于本次改动的判重规则（CKB 允许该用法且不会导致出资双算），不作为本批拒绝用例。
 
-依据：[Fiber PR #1850](https://github.com/nervosnetwork/fiber/pull/1850)（head `3020b1d55f1ddb3c22a6f16fceca4dd450ea7c20`，merge commit `0b67efdc6625b1e777887865584bdc0325ff91c4`，parent `b417b1dcd20cb7d3d56fb2976505ac7f3df0a07a`，已包含于 `develop` `ee646fd588a24b95d504d45fbd40fb3311cdca42`）；测试仓库基线 `origin/v0.11.0`（`9bbe596addbaccf05f403a43866fdda9f72fe98f`）；相关源码见附录 `Spec`。自动化已基于独立 V2 恶意对端分支 [gpBlockchain/fiber · p2p-tap-v0.11.0](https://github.com/gpBlockchain/fiber/commit/ec336353fd52d8edb744b8af087527cbd546eaa6)（`ec336353fd52d8edb744b8af087527cbd546eaa6`，零 `channel.rs` 改动，支持 `TxUpdate` 无损读写、`TxAbort` 载荷观测与带载荷投递及接收方 `temp -> final` 拦截重映射）、`framework/ckb_rpc_proxy.py` 只读请求记录以及独立 V2 攻击构建目标（`ATTACK_P2P_V011_DEV` / `@requires_attack_fnn`）完成落地。
+依据：[Fiber PR #1850](https://github.com/nervosnetwork/fiber/pull/1850)（head `3020b1d55f1ddb3c22a6f16fceca4dd450ea7c20`，merge commit `0b67efdc6625b1e777887865584bdc0325ff91c4`，parent `b417b1dcd20cb7d3d56fb2976505ac7f3df0a07a`，已包含于 `develop` `ee646fd588a24b95d504d45fbd40fb3311cdca42`）；测试仓库基线 `origin/v0.11.0`（`9bbe596addbaccf05f403a43866fdda9f72fe98f`）；相关源码见附录 `Spec`。自动化已基于独立 V2 恶意对端分支 [gpBlockchain/fiber · p2p-tap-v0.11.0](https://github.com/gpBlockchain/fiber/commit/ec336353fd52d8edb744b8af087527cbd546eaa6)（`ec336353fd52d8edb744b8af087527cbd546eaa6`，零 `channel.rs` 改动，支持 `TxUpdate` 无损读写、`TxAbort` 载荷观测与带载荷投递及接收方 `temp -> final` 拦截重映射）、`framework/ckb_rpc_proxy.py` 只读请求记录以及独立 V2 攻击构建目标（`ATTACK_FULL_HASH_DEV` / `@requires_attack_fnn`）完成落地。
 
 ## 需要你决定
 
-无（G1 各项决策已锁定：`FDUP-01`～`FDUP-05` 断言受害方精确本地 `failure_detail == "Peer sent us an invalid funding tx"` 并保留同进程恢复与重启持久化；保留 `FDUP-06` 作为正向对照；`AGENTS.md` 规范修订随本 PR 提交；`p2p-tap-v0.11.0` 与 `attack-p2p-v0.11.0/fnn` 独立拆分，不改动既有 `v0.10.0` `attack-full-payment-hash/fnn`）。
+无（G1 各项决策已锁定：`FDUP-01`～`FDUP-05` 断言受害方精确本地 `failure_detail == "Peer sent us an invalid funding tx"` 并保留同进程恢复与重启持久化；保留 `FDUP-06` 作为正向对照；`AGENTS.md` 规范修订随本 PR 提交；`p2p-tap-v0.11.0` 的攻击二进制放到 `attack-full-payment-hash/fnn`，由独立 CI 任务构建，不改动旧任务里的 `v0.10.0` 攻击二进制）。
 
 ## 用例
 
@@ -103,5 +103,5 @@
   - 受害方 `victim` 始终运行未修改的正式 `CURRENT_DEV` 二进制，仅经公开 JSON-RPC、真实 P2P、进程启停与独占只读 CKB RPC 代理观测；轮询失败记录时使用单次尝试、超时受限的 RPC 客户端，不让默认 60 秒重试掩盖瞬态异常。
   - 对端 `attacker` 经扩展后的 `p2p-tap` Dev RPC 控流与注入（自动化前先通过框架单元测试/冒烟验证：无损 `Transaction` JSON 往返、V2 版本化消息名与 `capture_in` 阻断本地投递、接收方 `temp -> final` 拦截重映射、以及非破坏性查看或投递返回 `TxAbort` 原始载荷）；负例据此同时验证精确线缆载荷 `"Funding aborted"` 与 `attacker` channel actor 处理后的 `Closed/FUNDING_ABORTED` 终态。
 - **证明边界与 CI 接入**：
-  - 证明层：真实构建的多进程 devnet 节点 + 真实 CKB devnet 链 + 真实 P2P 协议。自动化落位 `test_cases/fiber/devnet/security/test_funding_reject_duplicate_peer_entries.py`，长期回归固定使用未修改的 `CURRENT_DEV` 受害节点与独立 V2 攻击二进制 `ATTACK_P2P_V011_DEV`（`download/fiber/attack-p2p-v0.11.0/fnn`，标记 `@requires_attack_fnn`），保留既有 `v0.10.0` `attack-full-payment-hash/fnn` 与旧 `security/` / `compatibility/` 用例不变。
+  - 证明层：真实构建的多进程 devnet 节点 + 真实 CKB devnet 链 + 真实 P2P 协议。自动化落位 `test_cases/fiber/devnet/security/test_funding_reject_duplicate_peer_entries.py`，长期回归固定使用未修改的 `CURRENT_DEV` 受害节点与独立 V2 攻击二进制 `ATTACK_FULL_HASH_DEV`（`download/fiber/attack-full-payment-hash/fnn`，标记 `@requires_attack_fnn`），保留既有 `v0.10.0` `attack-full-payment-hash/fnn` 与旧 `security/` / `compatibility/` 用例不变。
   - 构建与 CI：`scripts/build_attack_fnn.sh --v011` 构建 `develop` 正式 `current/fnn` 与 `gpBlockchain/fiber` `p2p-tap-v0.11.0` 攻击二进制；`.github/workflows/fiber-attack-fnn.yml` 已将触发 `branches` 补入 `v0.11.0`、`paths` 补入 `framework/ckb_rpc_proxy.py`、`pytest.ini` 及相关框架单测，并新增独立 `attack-fnn-v011-regressions` 任务运行 `-m requires_attack_fnn`。

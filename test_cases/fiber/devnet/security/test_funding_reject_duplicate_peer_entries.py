@@ -617,7 +617,7 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         attacker = self._start_node(
             "attacker",
             attacker_priv,
-            fiber_version=FiberConfigPath.ATTACK_P2P_V011_DEV,
+            fiber_version=FiberConfigPath.ATTACK_FULL_HASH_DEV,
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
@@ -771,7 +771,7 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         attacker = self._start_node(
             "attacker",
             attacker_priv,
-            fiber_version=FiberConfigPath.ATTACK_P2P_V011_DEV,
+            fiber_version=FiberConfigPath.ATTACK_FULL_HASH_DEV,
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
@@ -913,7 +913,7 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         attacker = self._start_node(
             "attacker",
             attacker_priv,
-            fiber_version=FiberConfigPath.ATTACK_P2P_V011_DEV,
+            fiber_version=FiberConfigPath.ATTACK_FULL_HASH_DEV,
             ckb_rpc_url=self.node.rpcUrl,
             extra_config={
                 "fiber_open_channel_auto_accept_min_ckb_funding_amount": hex(10**18),
@@ -1079,7 +1079,7 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         attacker = self._start_node(
             "attacker",
             attacker_priv,
-            fiber_version=FiberConfigPath.ATTACK_P2P_V011_DEV,
+            fiber_version=FiberConfigPath.ATTACK_FULL_HASH_DEV,
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
@@ -1206,7 +1206,7 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         attacker = self._start_node(
             "attacker",
             attacker_priv,
-            fiber_version=FiberConfigPath.ATTACK_P2P_V011_DEV,
+            fiber_version=FiberConfigPath.ATTACK_FULL_HASH_DEV,
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
@@ -1337,7 +1337,7 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         attacker = self._start_node(
             "attacker",
             attacker_priv,
-            fiber_version=FiberConfigPath.ATTACK_P2P_V011_DEV,
+            fiber_version=FiberConfigPath.ATTACK_FULL_HASH_DEV,
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)

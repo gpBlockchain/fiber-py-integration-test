@@ -26,7 +26,7 @@ ATTACK_FIBER_REPOSITORY="${ATTACK_FIBER_REPOSITORY:-https://github.com/gpBlockch
 if [[ "$ATTACK_PROFILE" == "v0.11.0" ]]; then
     STOCK_FIBER_REF="${STOCK_FIBER_REF:-develop}"
     ATTACK_FIBER_REF="${ATTACK_FIBER_REF:-p2p-tap-v0.11.0}"
-    ATTACK_DESTINATION="${ATTACK_DESTINATION:-$ROOT_DIR/download/fiber/attack-p2p-v0.11.0/fnn}"
+    ATTACK_DESTINATION="${ATTACK_DESTINATION:-$ROOT_DIR/download/fiber/attack-full-payment-hash/fnn}"
     PROVENANCE_FILE="${PROVENANCE_FILE:-$ROOT_DIR/download/fiber/provenance-v0.11.0.env}"
 else
     STOCK_FIBER_REF="${STOCK_FIBER_REF:-v0.10.0}"
