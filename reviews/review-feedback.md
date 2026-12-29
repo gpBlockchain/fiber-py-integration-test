@@ -57,3 +57,9 @@
 - model: unavailable | cases: V2UP-18～22 PR1705-01 PR1705-02 MPP1705-10 H32V2-05 H32V2-11 H32V2-28 H32V2-29 H32V2-32 PR1728-01 PR1728-02 | feedback: 我们所有的用例测试的目的都是测试CURRENT_DEV, 目前要升级到CURRENT_DEV 需要先升级到0.10.1 之后才能升级，所以这些用例需要调整
 - model: unavailable | cases: V2UP-18～22 H32V2-05 H32V2-11 H32V2-28 H32V2-29 H32V2-32 PR1728-01 PR1728-02 | feedback: 6个v0.8.1用例改为v0.10.1建V2直升CURRENT_DEV，2个v0.7.0入口合并为1条v0.9.1->v0.10.1结清->CURRENT_DEV新开V2并移除重复test_data.py::test_old_fiber；混合路由保留CURRENT_DEV--V2-->v0.10.1--Legacy-->v0.10.1；H32V2-05走v0.9.1->v0.10.1结清->CURRENT_DEV归档与新开V2；H32V2-11与PR1728-01/02改为v0.10.1建V2->升CURRENT_DEV后验证撤销惩罚和并发结算余额
 - model: unavailable | cases: GRAPH-SYNC-01 GRAPH-SYNC-02 GRAPH-SYNC-03 | feedback: 似乎这个模块本来就有用例 你为什么不去改造 而是新写一份 这样会造成用例重复吧 你看看怎么整合好一点
+
+- model: gemini-4-neon-xhigh | cases: abandon-channel-peer-tx-abort.md (原 ABANDON-07 Stale) | feedback: 那删掉吧
+- model: gemini-4-neon-xhigh | cases: abandon-channel-peer-tx-abort.md (ABANDON-05 ABANDON-09 上游单测) | feedback: ABANDON-05选A ABANDON-09选A 单测不是我们测试人员负责的 你倒是也可以在本地写和跑 但是别维护进仓库里面 可以只做测试补充
+- model: gemini-4-neon-xhigh | cases: ABANDON-01 | feedback: 有没有现场的用例可以复用 我看你写了全新的一个用例
+- model: gemini-4-neon-xhigh | cases: ABANDON-01～09 | feedback: 我是希望最小化修改的 除非不得不自己重新搭一个 根据这个原则 你自己判断一下吧
+- model: gemini-4-neon-xhigh | cases: ABANDON-01 ABANDON-02 ABANDON-05 | feedback: 采纳独立复审建议：ABANDON-01/02 补充被动清理方重复调用 abandon_channel 报错且不影响复开；ABANDON-05 按实测现状（非契约）收口，测试树补常规通道接受后放弃窗口过短的 not_applicable 说明
