@@ -141,7 +141,7 @@ class TestTlcFeeProportionalMillionths(FiberTest):
                 "public": True,
                 # "tlc_min_value": hex(2 * 100000000)
                 # "funding_fee_rate": "0xffff",
-                "tlc_fee_proportional_millionths": "0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                "tlc_fee_proportional_millionths": "0xFFFFFFFFFFFFFFFF",
             }
         )
         self.wait_for_channel_state(
