@@ -7,6 +7,8 @@ import json
 
 import logging
 
+from framework.rpc_log import format_rpc_payload_for_debug
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -299,11 +301,15 @@ class FiberRPCClient:
         headers = {"content-type": "application/json"}
         headers.update(self.other_params)
         data = {"id": 42, "jsonrpc": "2.0", "method": method, "params": params}
-        LOGGER.debug(
-            "curl --location '{url}' --header 'Content-Type: application/json' --data '{data}'".format(
-                url=self.url, data=json.dumps(data, indent=4)
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug(
+                "curl --location '{url}' --header 'Content-Type: application/json' --data '{data}'".format(
+                    url=self.url,
+                    data=format_rpc_payload_for_debug(
+                        data, indent=4, preserve_error=False
+                    ),
+                )
             )
-        )
         last_retryable_error = None
         last_connection_error = None
         for i in range(self.try_count):
@@ -314,9 +320,12 @@ class FiberRPCClient:
                     headers=headers,
                     timeout=self.timeout,
                 ).json()
-                LOGGER.debug(
-                    "response:\n{response}".format(response=json.dumps(response))
-                )
+                if LOGGER.isEnabledFor(logging.DEBUG):
+                    LOGGER.debug(
+                        "response:\n{response}".format(
+                            response=format_rpc_payload_for_debug(response)
+                        )
+                    )
                 if "error" in response.keys():
                     error_message = response["error"].get("message", "Unknown error")
                     if any(

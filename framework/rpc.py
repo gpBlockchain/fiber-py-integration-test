@@ -6,6 +6,8 @@ import requests
 import json
 import logging
 
+from framework.rpc_log import format_rpc_payload_for_debug, truncate_rpc_log_text
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -254,7 +256,11 @@ class RPCClient:
         try_count = self.try_count if try_count is None else try_count
         headers = {"content-type": "application/json"}
         data = {"id": 42, "jsonrpc": "2.0", "method": method, "params": params}
-        LOGGER.debug(f"request:url:{self.url},data:\n{json.dumps(data)}")
+        request_body = json.dumps(data)
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug(
+                f"request:url:{self.url},data:\n{truncate_rpc_log_text(request_body)}"
+            )
         for i in range(try_count):
             timeout = self.timeout
             if self.deadline is not None:
@@ -265,11 +271,12 @@ class RPCClient:
             options = {} if timeout is None else {"timeout": timeout}
             try:
                 response = requests.post(
-                    self.url, data=json.dumps(data), headers=headers, **options
+                    self.url, data=request_body, headers=headers, **options
                 ).json()
                 if self.deadline is not None and time.monotonic() > self.deadline:
                     raise TimeoutError(f"RPC deadline exceeded: {method}")
-                LOGGER.debug(f"response:\n{json.dumps(response)}")
+                if LOGGER.isEnabledFor(logging.DEBUG):
+                    LOGGER.debug(f"response:\n{format_rpc_payload_for_debug(response)}")
                 if "error" in response.keys():
                     error_message = response["error"].get("message", "Unknown error")
                     raise Exception(f"Error: {error_message}")

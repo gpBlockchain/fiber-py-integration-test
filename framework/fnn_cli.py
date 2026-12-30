@@ -5,6 +5,7 @@ import logging
 
 import yaml
 
+from framework.rpc_log import truncate_rpc_log_text
 from framework.util import get_project_root
 
 LOGGER = logging.getLogger(__name__)
@@ -43,7 +44,8 @@ class FnnCli:
             cmd.append("--raw-data")
         cmd.extend(args)
 
-        LOGGER.debug("fnn-cli cmd: %s", " ".join(cmd))
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            LOGGER.debug("fnn-cli cmd: %s", truncate_rpc_log_text(" ".join(cmd)))
         run_env = None
         if env_override:
             run_env = os.environ.copy()
@@ -55,7 +57,13 @@ class FnnCli:
             timeout=timeout,
             env=run_env,
         )
-        LOGGER.debug("fnn-cli stdout: %s", result.stdout)
+        if LOGGER.isEnabledFor(logging.DEBUG):
+            stdout_for_log = (
+                result.stdout
+                if result.returncode != 0
+                else truncate_rpc_log_text(result.stdout)
+            )
+            LOGGER.debug("fnn-cli stdout: %s", stdout_for_log)
         if result.returncode != 0:
             LOGGER.debug("fnn-cli stderr: %s", result.stderr)
             raise Exception(
