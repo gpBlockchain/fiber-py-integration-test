@@ -63,3 +63,4 @@
 - model: gemini-4-neon-xhigh | cases: ABANDON-01 | feedback: 有没有现场的用例可以复用 我看你写了全新的一个用例
 - model: gemini-4-neon-xhigh | cases: ABANDON-01～09 | feedback: 我是希望最小化修改的 除非不得不自己重新搭一个 根据这个原则 你自己判断一下吧
 - model: gemini-4-neon-xhigh | cases: ABANDON-01 ABANDON-02 ABANDON-05 | feedback: 采纳独立复审建议：ABANDON-01/02 补充被动清理方重复调用 abandon_channel 报错且不影响复开；ABANDON-05 按实测现状（非契约）收口，测试树补常规通道接受后放弃窗口过短的 not_applicable 说明
+- model: gemini-4-neon-xhigh | cases: amount-zero-history-recovery.md (并发乱序完成单测) | feedback: 本地补一下单测，推送到个人 fork（sunchengzhu/fiber）留痕供后续评论引用

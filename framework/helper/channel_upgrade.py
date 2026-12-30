@@ -4,8 +4,10 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import time
 
 from framework.basic_fiber import check_port
+from framework.fiber_rpc import FiberRPCClient
 from framework.helper.fiber_ops import (
     get_channel,
     start_with_confirm,
@@ -51,7 +53,7 @@ def attach_saved_fiber(peer, builds):
     ), f"RPC {peer.rpc_port} 的节点身份或构建与 {home} 不符"
 
 
-def _preflight(peer, target):
+def _preflight(peer, target, *, timeout=90):
     cmd = [
         Path(get_project_root()) / target.fiber_bin_path,
         "-c",
@@ -65,22 +67,44 @@ def _preflight(peer, target):
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=90,
+        timeout=timeout,
         env={**os.environ, "FIBER_SECRET_KEY_PASSWORD": "password0", **peer.extra_env},
     )
     return result
 
 
-def migrate_stopped_store(peer, target):
+def migrate_stopped_store(peer, target, *, timeout=None):
     """预检并实际迁移同一原目录；不假设旧通道迁移后还出现在列表。"""
-    preflight = _preflight(peer, target)
-    assert preflight.returncode == 0, preflight.stdout[-3500:]
-    peer.fiber_config_enum = target
-    with (Path(peer.tmp_path) / "node.log").open("rb") as log:
-        log.seek(0, os.SEEK_END)
-        start_with_confirm(peer, fnn_log_level="info", timeout=90)
-        migration = log.read()
-    info = peer.get_client().node_info()
+    if timeout is None:
+        preflight = _preflight(peer, target, timeout=90)
+        assert preflight.returncode == 0, preflight.stdout[-3500:]
+        peer.fiber_config_enum = target
+        with (Path(peer.tmp_path) / "node.log").open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            start_with_confirm(peer, fnn_log_level="info", timeout=90)
+            migration = log.read()
+        info = peer.get_client().node_info()
+    else:
+        deadline = time.monotonic() + timeout
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"原库迁移预检前预算已耗尽 (timeout={timeout}s)"
+        preflight = _preflight(peer, target, timeout=remaining)
+        assert preflight.returncode == 0, preflight.stdout[-3500:]
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"原库迁移预检完成后预算已耗尽 (timeout={timeout}s)"
+        peer.fiber_config_enum = target
+        with (Path(peer.tmp_path) / "node.log").open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            start_with_confirm(peer, fnn_log_level="info", timeout=remaining)
+            migration = log.read()
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"原库迁移启动完成后预算已耗尽 (timeout={timeout}s)"
+        info = FiberRPCClient(
+            peer.get_client().url, try_count=1, timeout=min(5.0, remaining)
+        ).node_info()
+        assert (
+            deadline - time.monotonic() > 0
+        ), f"原库迁移 node_info 返回后预算已耗尽 (timeout={timeout}s)"
     print(
         f"原库预检通过且 RPC 就绪：port={peer.rpc_port} {info['version']} ({info['commit_hash']})"
     )

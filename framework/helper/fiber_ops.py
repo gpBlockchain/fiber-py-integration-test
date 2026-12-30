@@ -189,9 +189,10 @@ def start_with_confirm(
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
+    tail = log_path.read_text(errors="replace")[-4000:]
     raise TimeoutError(
         f"Port {fiber.rpc_port} did not become open within {timeout}s.\n"
-        f"--- node.log tail ---\n{log_path.read_text(errors="replace")[-4000:]}"
+        f"--- node.log tail ---\n{tail}"
     )
 
 
