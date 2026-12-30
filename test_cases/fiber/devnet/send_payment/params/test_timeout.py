@@ -40,7 +40,7 @@ def _channel_snapshot(fiber, channel_id: str) -> dict:
 def _list_payment_hashes(fiber, status=None) -> list:
     params = {"limit": hex(100)}
     if status is not None:
-        params["status"] = status
+        params["statuses"] = [status]
     result = fiber.get_client().list_payments(params)
     return [p["payment_hash"] for p in result["payments"]]
 

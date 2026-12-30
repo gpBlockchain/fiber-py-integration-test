@@ -274,10 +274,10 @@ class TestCliErrorHandlingNoChannel(SharedFiberTest):
         assert len(result["payments"]) == 0
 
     def test_list_payments_invalid_status(self):
-        """Filtering by an invalid status should fail or return empty."""
+        """Filtering by an invalid status should fail."""
         cli = FnnCli(f"http://127.0.0.1:{self.fiber1.rpc_port}")
         with pytest.raises(Exception):
-            cli.list_payments(status="InvalidStatus")
+            cli.list_payments(statuses=["InvalidStatus"])
 
     # ───────────────────────────────────────────────
     # output format edge cases

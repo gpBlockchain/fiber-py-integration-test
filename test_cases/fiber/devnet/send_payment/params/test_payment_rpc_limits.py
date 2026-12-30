@@ -26,12 +26,20 @@ class TestPaymentRpcLimits(FiberTest):
         result = self.fiber1.get_client().list_payments({"limit": hex(U64_MAX)})
         assert len(result["payments"]) <= 500
         assert len(result["payments"]) >= len(sent_hashes)
-        assert result["last_cursor"] == result["payments"][-1]["payment_hash"]
+        assert result["last_cursor"] is None
+
+        page1 = self.fiber1.get_client().list_payments({"limit": hex(10)})
+        assert len(page1["payments"]) == 10
+        assert page1["last_cursor"] is not None
 
         next_page = self.fiber1.get_client().list_payments(
-            {"limit": hex(U64_MAX), "after": result["last_cursor"]}
+            {"limit": hex(U64_MAX), "after": page1["last_cursor"]}
         )
         assert len(next_page["payments"]) <= 500
+        assert next_page["last_cursor"] is None
+        assert {p["payment_hash"] for p in page1["payments"]}.isdisjoint(
+            {p["payment_hash"] for p in next_page["payments"]}
+        )
 
     def test_send_payment_rejects_amount_plus_fee_overflow(self):
         self.open_channel(self.fiber1, self.fiber2, 300 * 100000000, 0)

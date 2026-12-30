@@ -170,6 +170,9 @@ class FiberRPCClient:
         """
         return self.call("get_invoice", [param])
 
+    def list_invoices(self, param=None):
+        return self.call("list_invoices", [{} if param is None else param])
+
     def disconnect_peer(self, param):
         return self.call("disconnect_peer", [param])
 
@@ -198,8 +201,8 @@ class FiberRPCClient:
         """
         return self.call("get_payment", [param])
 
-    def list_payments(self, param={}):
-        return self.call("list_payments", [param])
+    def list_payments(self, param=None):
+        return self.call("list_payments", [{} if param is None else param])
 
     def fee_report(self, param={}):
         """Fee summary by asset (forwarding fees). See fiber-json-types fee::FeeReportParams."""

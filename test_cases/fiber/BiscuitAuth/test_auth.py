@@ -388,3 +388,77 @@ class TestAuth(FiberTest):
         peers = withTimePermissionsFiberClient.list_peers()
         readPeers = readPeersPermissionsFiberClient.list_peers()
         assert peers["peers"] == readPeers["peers"]
+
+    # TEST-MAP: INV-LIST-10
+    def test_list_invoices_biscuit_auth(self):
+        """
+        1. 在未开鉴权的 fiber1 上创建一张测试发票，随后开启 Biscuit 公钥鉴权重启 fiber1。
+        2. 依次使用无 token、仅 write("invoices")、仅 read("payments")、仅 read("invoices") 及全权 rpc token 调用 list_invoices。
+        3. 断言仅持有 read("invoices") 与全权 token 放行并返回该发票，其余均返回 Unauthorized。
+        """
+        # 1. 创建发票后启用 Biscuit 公钥鉴权重启 fiber1。
+        invoice = self.fiber1.get_client().new_invoice(
+            {
+                "amount": hex(1 * 100000000),
+                "currency": "Fibd",
+                "description": "biscuit list_invoices auth check",
+                "expiry": "0xe10",
+                "payment_preimage": self.generate_random_preimage(),
+                "hash_algorithm": "sha256",
+            }
+        )
+        expected_hash = invoice["invoice"]["data"]["payment_hash"]
+
+        self.fiber1.stop()
+        self.fiber1.start(
+            rpc_biscuit_public_key="ed25519/383faaf0aff783efe70479ff34d645ba0d3d729e541b55b17d6344c551bcb1cd"
+        )
+
+        # 2. 构造不同权限的客户端：无 token、write("invoices")、read("payments")、read("invoices")、全权 rpc。
+        url = self.fiber1.get_client().url
+        no_token_client = FiberRPCClient(url, {}, 1)
+        read_invoices_client = FiberRPCClient(
+            url,
+            {
+                "Authorization": "Bearer EoEBChcKCGludm9pY2VzGAMiCQoHCAASAxiACBIkCAASICVntbqaMdAoL0RnPlYa9hZIKSHteY35WPq7rZeAqIiOGkBdpL3n1zj8vLXOgx_aj6y8x9QrNpXWhzEn3ZlG8CpfEl-5g9gr8FQkHR0vu2q2Db08TNeuC2_F6v3PS9n2qUEIIiIKIOn-geVslpAMBl3-9FjGnM66LS-FVDKAy1j80KMDQ3Yw"
+            },
+            1,
+        )
+        write_invoices_client = FiberRPCClient(
+            url,
+            {
+                "Authorization": "Bearer EoEBChcKCGludm9pY2VzGAMiCQoHCAESAxiACBIkCAASIGP1E2XvPIjo7-ZWUcsxBbY9A41jMCHg1YXGn7gUpLJBGkDZnhe48CRog6UYrxTe1HXF0PQPQsSzkcRYrjzxIACRdWyIFn3htiVWquT_LETdb99zyPkOih53kS7_M-N2AJkEIiIKIJMbRnk0SEzafTZE145UXf47lpfGxaQ0zIMS4Qg0Z1uc"
+            },
+            1,
+        )
+        read_payments_client = FiberRPCClient(
+            url,
+            {
+                "Authorization": "Bearer EoEBChcKCHBheW1lbnRzGAMiCQoHCAASAxiACBIkCAASIGYsRFFn589TOs6VHuZ6-BSGLTuJCsKVaJQlZGWgqtviGkCe21ZH7UsOAmlxmfffNWq7z7Jwl5EruNrGs1SWew8UJesZQhDsKh2Ady7gDtMoND4gEODraec1T76bvLHcGl8KIiIKIClDc2CoQYflPtisdyVLUUS6e1CWaharIj_DCwzwK86M"
+            },
+            1,
+        )
+        rpc_all_client = FiberRPCClient(
+            url,
+            {
+                "Authorization": "Bearer EsQCCtkBCghjaGFubmVscwoIbWVzc2FnZXMKBWNoYWluCgVncmFwaAoIaW52b2ljZXMKCHBheW1lbnRzCgVwZWVycwoKd2F0Y2h0b3dlchgDIgkKBwgBEgMYgAgiCQoHCAASAxiACCIJCgcIARIDGIEIIgkKBwgBEgMYgggiCQoHCAASAxiDCCIICgYIABICGBgiCQoHCAESAxiECCIJCgcIABIDGIQIIgkKBwgBEgMYhQgiCQoHCAASAxiFCCIJCgcIARIDGIYIIgkKBwgAEgMYhggiCQoHCAESAxiHCBIkCAASILebWZiVMVNRSxMq-CED9Y0GCKe7VMoYKjBhWKmJTg8sGkCyUmmbk7SA-fsbwQdDvA3hAhC86lT3KmoyP5hQvaTNS2PrzTrcoV4u2M1LqCBtoVFqrE7kMB9D5nfo_A2S6fYAIiIKIEw4XnRlMyolWgVi_b56CCU7y4_vNhF4CP8uolIx58TV"
+            },
+            1,
+        )
+
+        # 3. 断言未授权及仅写/跨模块读均返回 Unauthorized，仅 read("invoices") 与全权放行。
+        for denied_client in (
+            no_token_client,
+            write_invoices_client,
+            read_payments_client,
+        ):
+            with pytest.raises(Exception) as exc_info:
+                denied_client.list_invoices({})
+            assert "Unauthorized" in str(exc_info.value), exc_info.value
+
+        for allowed_client in (read_invoices_client, rpc_all_client):
+            result = allowed_client.list_invoices({})
+            assert [
+                i["invoice"]["data"]["payment_hash"] for i in result["invoices"]
+            ] == [expected_hash]
+            assert result["last_cursor"] is None

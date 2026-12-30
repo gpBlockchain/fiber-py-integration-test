@@ -81,7 +81,7 @@ class TestCliPayment(SharedFiberTest):
         self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
         cli1 = FnnCli(f"http://127.0.0.1:{self.fiber1.rpc_port}")
-        success_payments = cli1.list_payments(status="Success")
+        success_payments = cli1.list_payments(statuses=["Success"])
         assert "payments" in success_payments
         for p in success_payments["payments"]:
             assert p["status"] == "Success"
@@ -97,16 +97,16 @@ class TestCliPayment(SharedFiberTest):
         assert len(limited["payments"]) <= 2
 
     def test_list_payments_pagination(self):
-        """Test pagination via the after cursor."""
+        """Test pagination via the opaque after cursor."""
         for _ in range(5):
             self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
         cli1 = FnnCli(f"http://127.0.0.1:{self.fiber1.rpc_port}")
         page1 = cli1.list_payments(limit=2)
         assert len(page1["payments"]) == 2
+        assert page1["last_cursor"] is not None
 
-        last_hash = page1["payments"][-1]["payment_hash"]
-        page2 = cli1.list_payments(limit=2, after=last_hash)
+        page2 = cli1.list_payments(limit=2, after=page1["last_cursor"])
         assert "payments" in page2
         if len(page2["payments"]) > 0:
             assert (

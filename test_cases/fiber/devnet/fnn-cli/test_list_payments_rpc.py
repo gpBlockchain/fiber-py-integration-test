@@ -7,16 +7,19 @@ from framework.basic_share_fiber import SharedFiberTest
 
 
 class TestListPaymentsRpcShared(SharedFiberTest):
-    """Comprehensive tests for the list_payments RPC method added in PR #1144.
+    """Comprehensive tests for the list_payments RPC method (updated for nervosnetwork/fiber#1945).
 
     list_payments params:
-      - status: Optional<PaymentStatus> (Created | Inflight | Success | Failed)
-      - limit:  Optional<u64> (hex, default 15)
-      - after:  Optional<Hash256> (exclusive pagination cursor)
+      - statuses:         Optional<Vec<PaymentStatus>> (Created | Inflight | Success | Failed)
+      - created_at_start: Optional<u128> (hex, Unix ms)
+      - created_at_end:   Optional<u128> (hex, Unix ms)
+      - order:            Optional<SortOrder> ("desc" | "asc", default "desc")
+      - limit:            Optional<u64> (hex, default 15, capped at 500)
+      - after:            Optional<JsonBytes> (opaque pagination cursor)
 
     list_payments returns:
       - payments:    Vec<GetPaymentCommandResult>
-      - last_cursor: Option<Hash256>
+      - last_cursor: Option<JsonBytes>
     """
 
     def setUp(self):
@@ -75,7 +78,7 @@ class TestListPaymentsRpcShared(SharedFiberTest):
         """Successful payment should have a non-negative fee."""
         self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
-        result = self.fiber1.get_client().list_payments({"status": "Success"})
+        result = self.fiber1.get_client().list_payments({"statuses": ["Success"]})
         for p in result["payments"]:
             assert int(p["fee"], 16) >= 0
 
@@ -110,10 +113,10 @@ class TestListPaymentsRpcShared(SharedFiberTest):
     # ───────────────────────────────────────────────
 
     def test_list_payments_filter_by_status_success(self):
-        """Filter list_payments by status=Success."""
+        """Filter list_payments by statuses=[Success]."""
         self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
-        result = self.fiber1.get_client().list_payments({"status": "Success"})
+        result = self.fiber1.get_client().list_payments({"statuses": ["Success"]})
         assert "payments" in result
         assert len(result["payments"]) >= 1
         for p in result["payments"]:
@@ -123,7 +126,7 @@ class TestListPaymentsRpcShared(SharedFiberTest):
         """Filter by Created status — completed payments should not appear."""
         self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
-        result = self.fiber1.get_client().list_payments({"status": "Created"})
+        result = self.fiber1.get_client().list_payments({"statuses": ["Created"]})
         assert "payments" in result
         for p in result["payments"]:
             assert p["status"] == "Created"
@@ -143,7 +146,7 @@ class TestListPaymentsRpcShared(SharedFiberTest):
 
         time.sleep(8)
 
-        result = self.fiber1.get_client().list_payments({"status": "Failed"})
+        result = self.fiber1.get_client().list_payments({"statuses": ["Failed"]})
         assert "payments" in result
         for p in result["payments"]:
             assert p["status"] == "Failed"
@@ -153,7 +156,9 @@ class TestListPaymentsRpcShared(SharedFiberTest):
         """When filtering by Success, Failed payments should not appear and vice versa."""
         self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
-        success_result = self.fiber1.get_client().list_payments({"status": "Success"})
+        success_result = self.fiber1.get_client().list_payments(
+            {"statuses": ["Success"]}
+        )
         all_result = self.fiber1.get_client().list_payments({"limit": "0xff"})
 
         success_hashes = {p["payment_hash"] for p in success_result["payments"]}
@@ -181,13 +186,15 @@ class TestListPaymentsRpcShared(SharedFiberTest):
         assert len(result["payments"]) == 3
 
     def test_list_payments_limit_1(self):
-        """Limit=1 should return exactly one payment."""
+        """Limit=1 should return exactly one payment and an opaque cursor when more exist."""
         for _ in range(3):
             self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
         result = self.fiber1.get_client().list_payments({"limit": hex(1)})
         assert len(result["payments"]) == 1
-        assert result["last_cursor"] == result["payments"][0]["payment_hash"]
+        assert isinstance(result["last_cursor"], str) and result[
+            "last_cursor"
+        ].startswith("0x")
 
     def test_list_payments_limit_greater_than_total(self):
         """Limit > total payments should return all payments."""
@@ -198,13 +205,13 @@ class TestListPaymentsRpcShared(SharedFiberTest):
         assert len(result["payments"]) >= 3
 
     def test_list_payments_limit_with_status_filter(self):
-        """Limit combined with status filter."""
+        """Limit combined with statuses filter."""
         for _ in range(5):
             self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
         result = self.fiber1.get_client().list_payments(
             {
-                "status": "Success",
+                "statuses": ["Success"],
                 "limit": hex(2),
             }
         )
@@ -217,12 +224,19 @@ class TestListPaymentsRpcShared(SharedFiberTest):
     # ───────────────────────────────────────────────
 
     def test_list_payments_last_cursor_field(self):
-        """last_cursor should equal the last payment's hash, or None if empty."""
-        self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
+        """last_cursor should be an opaque hex cursor when more rows exist and None at EOF."""
+        for _ in range(2):
+            self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
-        result = self.fiber1.get_client().list_payments({})
-        assert len(result["payments"]) >= 1
-        assert result["last_cursor"] == result["payments"][-1]["payment_hash"]
+        partial = self.fiber1.get_client().list_payments({"limit": hex(1)})
+        assert len(partial["payments"]) == 1
+        assert isinstance(partial["last_cursor"], str) and partial[
+            "last_cursor"
+        ].startswith("0x")
+
+        full = self.fiber1.get_client().list_payments({"limit": hex(500)})
+        assert len(full["payments"]) >= 2
+        assert full["last_cursor"] is None
 
     def test_list_payments_pagination_no_overlap(self):
         """Paginated pages should not have overlapping payments."""
@@ -252,30 +266,30 @@ class TestListPaymentsRpcShared(SharedFiberTest):
 
         all_hashes = set()
         cursor = None
-        while cursor is None or len(cursor) == len(
-            "0x2c429d832f40ae6b1a04a4801eed53cce2524ccd4bf3430306259e4ee41f46d7"
-        ):
+        for _ in range(500):
             params = {"limit": hex(2)}
             if cursor is not None:
                 params["after"] = cursor
             page = self.fiber1.get_client().list_payments(params)
-            if len(page["payments"]) == 0:
-                break
             for p in page["payments"]:
                 all_hashes.add(p["payment_hash"])
             cursor = page["last_cursor"]
+            if cursor is None:
+                break
+        else:
+            raise AssertionError("pagination did not terminate within 500 pages")
 
         for h in sent_hashes:
             assert h in all_hashes, f"Payment {h} missing from paginated results"
 
     def test_list_payments_pagination_with_status_filter(self):
-        """Pagination combined with status filter."""
+        """Pagination combined with statuses filter."""
         for _ in range(4):
             self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
         page1 = self.fiber1.get_client().list_payments(
             {
-                "status": "Success",
+                "statuses": ["Success"],
                 "limit": hex(2),
             }
         )
@@ -286,7 +300,7 @@ class TestListPaymentsRpcShared(SharedFiberTest):
         if page1["last_cursor"] is not None:
             page2 = self.fiber1.get_client().list_payments(
                 {
-                    "status": "Success",
+                    "statuses": ["Success"],
                     "limit": hex(2),
                     "after": page1["last_cursor"],
                 }
@@ -295,12 +309,12 @@ class TestListPaymentsRpcShared(SharedFiberTest):
                 assert p["status"] == "Success"
 
     def test_list_payments_after_nonexistent_hash(self):
-        """Using a non-existent payment_hash as after cursor."""
+        """A raw 32-byte hash is no longer a valid opaque cursor and must be rejected."""
         self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
         fake_hash = "0x" + "ab" * 32
-        result = self.fiber1.get_client().list_payments({"after": fake_hash})
-        assert "payments" in result
+        with pytest.raises(Exception):
+            self.fiber1.get_client().list_payments({"after": fake_hash})
 
     # ───────────────────────────────────────────────
     # Ordering
@@ -358,7 +372,9 @@ class TestListPaymentsRpcShared(SharedFiberTest):
         self.send_payment(self.fiber1, self.fiber2, 1 * 100000000)
 
         result_all = self.fiber1.get_client().list_payments({})
-        result_success = self.fiber1.get_client().list_payments({"status": "Success"})
+        result_success = self.fiber1.get_client().list_payments(
+            {"statuses": ["Success"]}
+        )
 
         assert len(result_success["payments"]) <= len(result_all["payments"])
 

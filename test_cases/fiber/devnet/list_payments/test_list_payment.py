@@ -1,6 +1,7 @@
-"""PR #1721: list_payments filters by effective payment status."""
+"""PR #1721: list_payments filters by effective payment status (adapted for nervosnetwork/fiber#1945)."""
 
 import hashlib
+import time
 
 from framework.basic_fiber import FiberTest
 
@@ -39,10 +40,10 @@ class TestListPayments(FiberTest):
 
         # 3. 同时读取两个过滤结果，再断言；失败日志保留完整的状态分歧。
         inflight = self.fiber1.get_client().list_payments(
-            {"status": "Inflight", "limit": hex(16)}
+            {"statuses": ["Inflight"], "limit": hex(16)}
         )
         created = self.fiber1.get_client().list_payments(
-            {"status": "Created", "limit": hex(16)}
+            {"statuses": ["Created"], "limit": hex(16)}
         )
         assert (
             self.fiber2.get_client().get_invoice({"payment_hash": payment_hash})[
@@ -58,7 +59,7 @@ class TestListPayments(FiberTest):
         )
         assert [p["payment_hash"] for p in inflight["payments"]] == [payment_hash]
         assert inflight["payments"][0]["status"] == "Inflight"
-        assert inflight["last_cursor"] == payment_hash
+        assert inflight["last_cursor"] is None
         assert created["payments"] == []
         assert created["last_cursor"] is None
 
@@ -118,31 +119,38 @@ class TestListPayments(FiberTest):
             else:
                 self.wait_invoice_state(self.fiber2, payment_hash, "Paid", 120, 1)
                 self.wait_payment_state(self.fiber1, payment_hash, "Success", 120)
+            time.sleep(0.02)
 
-        # 3. 预先分组决定期望集合，get_payment 只作一致性对照。
+        # 3. 预先分组决定期望集合，get_payment 只作一致性对照；order="asc" 按创建顺序核对。
         for payment_hash, expected_status in expected_statuses.items():
             detail = self.fiber1.get_client().get_payment(
                 {"payment_hash": payment_hash}
             )
             assert detail["status"] == expected_status
 
-        inflight = self.fiber1.get_client().list_payments({"status": "Inflight"})
+        inflight = self.fiber1.get_client().list_payments(
+            {"statuses": ["Inflight"], "order": "asc"}
+        )
         assert [p["payment_hash"] for p in inflight["payments"]] == hold_hashes
         assert all(p["status"] == "Inflight" for p in inflight["payments"])
-        assert inflight["last_cursor"] == hold_hashes[-1]
+        assert inflight["last_cursor"] is None
 
-        created = self.fiber1.get_client().list_payments({"status": "Created"})
+        created = self.fiber1.get_client().list_payments(
+            {"statuses": ["Created"], "order": "asc"}
+        )
         assert created["payments"] == []
         assert created["last_cursor"] is None
 
-        success = self.fiber1.get_client().list_payments({"status": "Success"})
+        success = self.fiber1.get_client().list_payments(
+            {"statuses": ["Success"], "order": "asc"}
+        )
         assert [
             p["payment_hash"] for p in success["payments"]
         ] == success_hashes, f"expected Success hashes {success_hashes}, got {success}"
         assert all(p["status"] == "Success" for p in success["payments"])
-        assert success["last_cursor"] == success_hashes[-1]
+        assert success["last_cursor"] is None
 
-        all_payments = self.fiber1.get_client().list_payments({})
+        all_payments = self.fiber1.get_client().list_payments({"order": "asc"})
         assert [p["payment_hash"] for p in all_payments["payments"]] == [
             payment_hash for payment_hash, _ in planned_payments
         ]
@@ -150,46 +158,52 @@ class TestListPayments(FiberTest):
             p["status"] == expected_statuses[p["payment_hash"]]
             for p in all_payments["payments"]
         )
-        assert all_payments["last_cursor"] == planned_payments[-1][0]
+        assert all_payments["last_cursor"] is None
 
-        # 4. 第一页跨过 Success，第二页仍须取到最后一笔 Inflight。
+        # 4. 第一页跨过 Success，第二页取到最后一笔 Inflight 并直接收口为 None。
         page1 = self.fiber1.get_client().list_payments(
-            {"status": "Inflight", "limit": hex(2)}
+            {"statuses": ["Inflight"], "order": "asc", "limit": hex(2)}
         )
         assert [p["payment_hash"] for p in page1["payments"]] == hold_hashes[:2]
         assert all(p["status"] == "Inflight" for p in page1["payments"])
-        assert page1["last_cursor"] == hold_hashes[1]
+        assert isinstance(page1["last_cursor"], str) and page1[
+            "last_cursor"
+        ].startswith("0x")
 
         page2 = self.fiber1.get_client().list_payments(
-            {"status": "Inflight", "limit": hex(2), "after": page1["last_cursor"]}
+            {
+                "statuses": ["Inflight"],
+                "order": "asc",
+                "limit": hex(2),
+                "after": page1["last_cursor"],
+            }
         )
         assert [p["payment_hash"] for p in page2["payments"]] == hold_hashes[2:]
         assert all(p["status"] == "Inflight" for p in page2["payments"])
-        assert page2["last_cursor"] == hold_hashes[2]
-
-        page3 = self.fiber1.get_client().list_payments(
-            {"status": "Inflight", "limit": hex(2), "after": page2["last_cursor"]}
-        )
-        assert page3["payments"] == []
-        assert page3["last_cursor"] is None
+        assert page2["last_cursor"] is None
         assert [
             p["payment_hash"] for p in page1["payments"] + page2["payments"]
         ] == hold_hashes
 
-        # 5. 游标指向不匹配的 Success 记录，也必须返回其后的 Inflight。
+        # 5. 游标指向不匹配的 Success 记录（取自全量第 4 条），也必须返回其后的 Inflight。
+        prefix_four = self.fiber1.get_client().list_payments(
+            {"order": "asc", "limit": hex(4)}
+        )
+        assert prefix_four["payments"][-1]["payment_hash"] == success_hashes[-1]
+        assert prefix_four["last_cursor"] is not None
         after_success = self.fiber1.get_client().list_payments(
-            {"status": "Inflight", "limit": hex(2), "after": success_hashes[-1]}
+            {
+                "statuses": ["Inflight"],
+                "order": "asc",
+                "limit": hex(2),
+                "after": prefix_four["last_cursor"],
+            }
         )
         assert [p["payment_hash"] for p in after_success["payments"]] == [
             hold_hashes[-1]
         ]
         assert after_success["payments"][0]["status"] == "Inflight"
-        assert after_success["last_cursor"] == hold_hashes[-1]
-        after_last = self.fiber1.get_client().list_payments(
-            {"status": "Inflight", "limit": hex(2), "after": hold_hashes[-1]}
-        )
-        assert after_last["payments"] == []
-        assert after_last["last_cursor"] is None
+        assert after_success["last_cursor"] is None
 
         # 6. 结算中间持单并等待终态，再核对全部列表中的状态迁移。
         settled_hash, settled_preimage = planned_payments[2]
@@ -206,24 +220,32 @@ class TestListPayments(FiberTest):
         )
         expected_statuses[settled_hash] = "Success"
 
-        inflight_after = self.fiber1.get_client().list_payments({"status": "Inflight"})
+        inflight_after = self.fiber1.get_client().list_payments(
+            {"statuses": ["Inflight"], "order": "asc"}
+        )
         assert [p["payment_hash"] for p in inflight_after["payments"]] == [
             hold_hashes[0],
             hold_hashes[2],
         ]
         assert all(p["status"] == "Inflight" for p in inflight_after["payments"])
 
-        success_after = self.fiber1.get_client().list_payments({"status": "Success"})
-        assert [p["payment_hash"] for p in success_after["payments"]] == sorted(
-            success_hashes + [settled_hash]
+        success_after = self.fiber1.get_client().list_payments(
+            {"statuses": ["Success"], "order": "asc"}
         )
+        assert [p["payment_hash"] for p in success_after["payments"]] == [
+            planned_payments[1][0],
+            planned_payments[2][0],
+            planned_payments[3][0],
+        ]
         assert all(p["status"] == "Success" for p in success_after["payments"])
 
-        created_after = self.fiber1.get_client().list_payments({"status": "Created"})
+        created_after = self.fiber1.get_client().list_payments(
+            {"statuses": ["Created"], "order": "asc"}
+        )
         assert created_after["payments"] == []
         assert created_after["last_cursor"] is None
 
-        all_after = self.fiber1.get_client().list_payments({})
+        all_after = self.fiber1.get_client().list_payments({"order": "asc"})
         assert [p["payment_hash"] for p in all_after["payments"]] == [
             payment_hash for payment_hash, _ in planned_payments
         ]

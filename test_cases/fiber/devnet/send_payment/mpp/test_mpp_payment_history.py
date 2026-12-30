@@ -354,6 +354,8 @@ class TestMppPaymentHistory(MppFixture):
                 assert row["payment_hash"] not in found and row["status"] == "Success"
                 assert not row.get("failed_error") and row.get("payment_preimage")
                 found[row["payment_hash"]] = row["payment_preimage"]
+            if page["last_cursor"] is None:
+                return found
             assert page["last_cursor"] != cursor
             cursor = page["last_cursor"]
         raise AssertionError("历史遍历未结束")

@@ -1085,7 +1085,7 @@ class TestMppUpgrade(MppFixture):
         for _ in range(20):
             request = {"limit": "0x1"}
             if status is not None:
-                request["status"] = status
+                request["statuses"] = [status]
             if cursor is not None:
                 request["after"] = cursor
             page = self.sender.get_client().list_payments(request)
@@ -1099,6 +1099,8 @@ class TestMppUpgrade(MppFixture):
                 assert row["status"] == status
             rows[row["payment_hash"]] = row
             cursor = page["last_cursor"]
+            if cursor is None:
+                return rows
             assert cursor not in seen_cursors
             seen_cursors.add(cursor)
         raise AssertionError("分页未在固定上限内结束")
