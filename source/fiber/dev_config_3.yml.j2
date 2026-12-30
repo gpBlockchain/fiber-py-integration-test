@@ -1,7 +1,7 @@
 fiber:
   listening_addr: {{ fiber_listening_addr | default("/ip4/127.0.0.1/tcp/8228") }}
   chain: dev.toml
-  announce_listening_addr: true
+  announce_listening_addr: {% if fiber_announce_listening_addr is defined %}{{ 'true' if fiber_announce_listening_addr else 'false' }}{% else %}true{% endif %}
   announce_private_addr: {{ fiber_announce_private_addr | default(true) }}
   {% if fiber_reuse_port_for_websocket is defined %}
   reuse_port_for_websocket: {% if fiber_reuse_port_for_websocket %}true{% else %}false{% endif %}
@@ -171,8 +171,9 @@ ckb:
   {% if ckb_tx_tracing_polling_interval_ms is defined %}
   tx_tracing_polling_interval_ms: {{ ckb_tx_tracing_polling_interval_ms }}
   {% endif %}
-  {% if ckb_udt_whitelist is defined %}
+  {% if ckb_udt_whitelist is defined or ckb_extra_udt_whitelist is defined %}
   udt_whitelist:
+    {% if ckb_udt_whitelist is defined %}
     - name: XUDT
       script:
         code_hash: 0x102583443ba6cfe5a3ac268bbb4475fb63eb497dce077f126ad3b148d4f4f8f8
@@ -184,6 +185,25 @@ ckb:
             hash_type: type
             args: 0x910391089634a0d2c716586f03e4c053f06e461c8d75a428ff045006e856a6a6
       auto_accept_amount: {{ fiber_auto_accept_amount | default(1000000000)}}
+    {% endif %}
+    {% if ckb_extra_udt_whitelist is defined %}
+    {% for udt in ckb_extra_udt_whitelist %}
+    - name: {{ udt.name | to_json }}
+      script:
+        code_hash: {{ udt.code_hash | to_json }}
+        hash_type: {{ udt.hash_type | to_json }}
+        args: {{ udt.args | to_json }}
+      cell_deps:
+        - cell_dep:
+            out_point:
+              tx_hash: {{ udt.cell_dep_tx_hash | to_json }}
+              index: {{ udt.cell_dep_index | to_json }}
+            dep_type: {{ udt.dep_type | default("code") | to_json }}
+      {% if udt.auto_accept_amount is defined and udt.auto_accept_amount is not none %}
+      auto_accept_amount: {{ udt.auto_accept_amount }}
+      {% endif %}
+    {% endfor %}
+    {% endif %}
   {% endif %}
 
 services:
