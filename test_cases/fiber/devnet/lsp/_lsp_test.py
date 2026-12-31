@@ -260,6 +260,10 @@ def _start_lsp_node_pair(
         },
     )
     owner.fibers.extend((owner.fiber1, owner.fiber2))
+    cluster_clock = getattr(owner, "cluster_clock", None)
+    if cluster_clock is not None:
+        cluster_clock.apply_to_env(owner.fiber1.extra_env)
+        cluster_clock.apply_to_env(owner.fiber2.extra_env)
     owner.udtContract = UdtContract(XUDT_TX_HASH, 0)
     deploy_hash, deploy_index = owner.udtContract.get_deploy_hash_and_index()
     owner.node.getClient().clear_tx_pool()
@@ -295,6 +299,7 @@ def _start_lsp_node_pair(
         default_max_tenants=default_max_tenants,
     )
     try:
+        owner.fiber1_started_at = time.monotonic()
         for fiber in owner.fibers:
             fiber.start(fnn_log_level=owner.fnn_log_level, wait=False)
         for fiber in owner.fibers:
@@ -373,6 +378,13 @@ class _LspTenantMixin:
         )
         return int(result["close_fee"])
 
+    def _now_ms(self):
+        clock = getattr(self, "cluster_clock", None)
+        return clock.now_ms() if clock is not None else int(time.time() * 1000)
+
+    def _now_s(self):
+        return self._now_ms() / 1000.0
+
     def _epoch_duration_ms(self):
         return (
             int(self.node.getClient().get_consensus()["epoch_duration_target"], 16)
@@ -437,11 +449,14 @@ class _LspTenantMixin:
                 self.operator_token,
             ]
             agent_command.extend(self.agent_extra_args)
+            agent_env = {**os.environ, "LSP_NODE_ID": str(self.public_key)}
+            if getattr(self, "cluster_clock", None) is not None:
+                self.cluster_clock.apply_to_env(agent_env)
             agent = subprocess.Popen(
                 agent_command,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                env={**os.environ, "LSP_NODE_ID": str(self.public_key)},
+                env=agent_env,
             )
             self.addCleanup(stop_agent, agent)
             for _ in range(60):
@@ -468,6 +483,7 @@ class _LspTenantMixin:
             self.fiber1.client.call(
                 "lsp_ensure_tenant", [{"tenant_id": status["tenant_id"]}]
             )
+            tenant_ensured_at = time.monotonic()
             wallet = self.Ckb_cli.util_key_info_by_private_key(private_key)
             funding_script = self._wallet_lock(wallet)
             shutdown_script = self._tenant_shutdown_script(label, funding_script)
@@ -484,6 +500,7 @@ class _LspTenantMixin:
                 "log": log,
                 "shutdown_script": shutdown_script,
                 "control_calls": [],
+                "ensured_at": tenant_ensured_at,
             }
             config = yaml.load(config_path.read_text(), Loader=yaml.BaseLoader)
             scripts = {item["name"]: item for item in config["fiber"]["scripts"]}
@@ -698,7 +715,7 @@ class _LspTenantMixin:
         signed = sign_wallet_funding(self, proposal, tenant["private_key"])
         assert all(signed[field] == proposal[field] for field in RAW_FUNDING_FIELDS)
         assert (
-            time.time() < tenant["original_funding_deadline"]
+            self._now_s() < tenant["original_funding_deadline"]
         ), "original external funding window expired"
         remaining = min(10, deadline - time.monotonic())
         assert remaining > 0, "opening budget exhausted before wallet submission"
@@ -862,7 +879,7 @@ class _ChannelSigningMixin:
             opening_deadline = min(
                 opening_deadline, self.tenant["original_funding_deadline"]
             )
-        assert opening_deadline - time.time() >= self.opening_window_margin
+        assert opening_deadline - self._now_s() >= self.opening_window_margin
 
     def _channel(self, client, channel_id=None):
         channel_id = channel_id or self.channel_id
