@@ -130,7 +130,15 @@ def configure_udt_whitelist(fiber, udt, udt_dep):
     path.write_text(config)
 
 
-def start_hosted_public_node(test, private_key, *, udt=None, udt_dep=None):
+def start_hosted_public_node(
+    test,
+    private_key,
+    *,
+    udt=None,
+    udt_dep=None,
+    max_active_tenants=2,
+    extra_env=None,
+):
     """Start a normal FNN with an operator token for this isolated devnet."""
     wallet_assets = test.hosted_wallet_assets
     index = len(test.new_fibers)
@@ -141,6 +149,10 @@ def start_hosted_public_node(test, private_key, *, udt=None, udt_dep=None):
         str(test.extra_fiber_rpc_port + index),
         str(test.extra_fiber_p2p_port + index),
     )
+    if extra_env:
+        public_t.extra_env.update(extra_env)
+    elif getattr(test, "cluster_clock", None) is not None:
+        test.cluster_clock.apply_to_env(public_t.extra_env)
     test.fibers.append(public_t)
     test.new_fibers.append(public_t)
     public_t.prepare(
@@ -166,7 +178,9 @@ def start_hosted_public_node(test, private_key, *, udt=None, udt_dep=None):
         f"  biscuit_public_key: {BISCUIT_PUBLIC_KEY}\n"
         f"  biscuit_private_key_path: {json.dumps(str(wallet_assets / 'biscuit-private-key'))}\n",
     )
-    config_path.write_text(config + "\nlsp:\n  max_active_tenants: 2\n")
+    config_path.write_text(
+        config + f"\nlsp:\n  max_active_tenants: {max_active_tenants}\n"
+    )
     if udt is not None:
         configure_udt_whitelist(public_t, udt, udt_dep)
     operator_token = (wallet_assets / "lsp-operator-token").read_text().strip()
@@ -183,14 +197,24 @@ def start_hosted_public_node(test, private_key, *, udt=None, udt_dep=None):
 class HostedWallet:
     """Keep an application-side SDK signer alive across protocol transitions."""
 
-    def __init__(self, public_t, ckb_rpc, operator_token, wallet_assets):
+    def __init__(
+        self,
+        public_t,
+        ckb_rpc,
+        operator_token,
+        wallet_assets,
+        *,
+        store_name="hosted-wallet",
+        extra_env=None,
+    ):
         self.public_t = public_t
         self.ckb_rpc = ckb_rpc
         self.url = public_t.get_client().url
         self.operator_token = operator_token
         self.binary = wallet_assets / "hosted_wallet"
-        self.store = Path(public_t.tmp_path) / "hosted-wallet"
+        self.store = Path(public_t.tmp_path) / store_name
         self.log = self.store / "wallet.log"
+        self.extra_env = dict(extra_env or {})
 
     def __enter__(self):
         self.store.mkdir(parents=True, exist_ok=True)
@@ -198,6 +222,7 @@ class HostedWallet:
         with token_file.open("x", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(self.operator_token)
+        env = {**os.environ, **self.extra_env} if self.extra_env else None
         with self.log.open("w", encoding="utf-8") as log:
             self.process = subprocess.Popen(
                 [
@@ -220,6 +245,7 @@ class HostedWallet:
                 stderr=log,
                 text=True,
                 bufsize=1,
+                env=env,
             )
         try:
             self.status = self.call("initialize")
@@ -242,7 +268,7 @@ class HostedWallet:
         finally:
             self.process.stdout.close()
 
-    def call(self, operation, *, timeout=20, **params):
+    def call(self, operation, *, timeout=20, expect_error=False, **params):
         stdin = self.process.stdin
         stdout = self.process.stdout
         assert self.process.poll() is None, (operation, self.log.read_text()[-4000:])
@@ -253,6 +279,9 @@ class HostedWallet:
         message = stdout.readline()
         assert message, (operation, self.log.read_text()[-4000:])
         reply = json.loads(message)
+        if expect_error:
+            assert "error" in reply, (operation, reply)
+            return reply["error"]
         assert "error" not in reply, (operation, reply.get("error"))
         return reply["result"]
 
@@ -375,12 +404,29 @@ def sign_wallet_funding(test, tx, wallet_key, *, mixed_locks=False):
     return funded
 
 
+def fund_self_funded_claim(template_tx, payout_lock, fee):
+    """Deduct fee directly from a sufficiently large CKB payout without extra inputs."""
+    funded = deepcopy(template_tx)
+    payout = funded["outputs"][-1]
+    payout["lock"] = payout_lock
+    payout["capacity"] = hex(int(payout["capacity"], 16) - fee)
+    return funded
+
+
 def fund_ckb_claim(
-    test, template_tx, backup_outpoint, backup_capacity, payout_lock, wallet_key, fee
+    test,
+    template_tx,
+    backup_outpoint,
+    backup_capacity,
+    payout_lock,
+    wallet_key,
+    fee,
+    *,
+    input_since="0x0",
 ):
     """Consolidate the exact CKB claim and the tenant's reserve into one output."""
     funded = deepcopy(template_tx)
-    funded["inputs"].append({"previous_output": backup_outpoint, "since": "0x0"})
+    funded["inputs"].append({"previous_output": backup_outpoint, "since": input_since})
     payout = funded["outputs"][-1]
     payout["lock"] = payout_lock
     payout["capacity"] = hex(int(payout["capacity"], 16) + backup_capacity - fee)

@@ -1201,6 +1201,46 @@ jobs:
           path: ./report
       - *publish_fnn_coverage
 
+  fiber_test_lsp_refund:
+    needs: prepare
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v3
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v3
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
+
+      - name: Download prepare backup
+        uses: actions/download-artifact@v4
+        with:
+          name: prepare-backup-${{ runner.os }}
+          path: ./
+
+      - name: Extract tarball and restore permissions
+        run: |
+          tar -xzf prepare-backup.tar.gz
+          tar -xzf watchtower-fiber-source.tar.gz
+
+      - name: Run fiber_test_demo
+        run: make fiber_test_demo FIBER_TEST_DEMO="test_cases/fiber/devnet/lsp/test_tlc_timeout_refund.py"
+
+      - name: Publish reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jfoa-lsp-refund-reports-${{ runner.os }}
+          path: ./report
+      - *publish_fnn_coverage
+
   rocksdb_coverage_union:
     if: always() && inputs.rocksdb_coverage && needs.prepare.result == 'success'
     needs:
@@ -1229,6 +1269,7 @@ jobs:
       - fiber_test_lsp_payments
       - fiber_test_lsp_deadlines
       - fiber_test_lsp_delivery
+      - fiber_test_lsp_refund
     uses: ./.github/workflows/fiber-coverage.yml
     with:
       measured_jobs: ${{ toJSON(needs) }}

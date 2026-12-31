@@ -20,8 +20,8 @@ use fiber_json_types::{
     WatchtowerSigningStatus,
 };
 use fiber_lsp_sdk::{
-    ChainVerifier, HostedSession, HostedSessionState, OnchainSpendAuthorization, OpeningNetwork,
-    ProcessOutcome, RootKey, RootSigner, SignerError, SubmitParams, VerifiedCell,
+    ChainVerifier, ChannelKeyId, HostedSession, HostedSessionState, OnchainSpendAuthorization,
+    OpeningNetwork, ProcessOutcome, RootKey, RootSigner, SignerError, SubmitParams, VerifiedCell,
 };
 use fiber_lsp_sdk_agent::{
     Agent, AgentConfig, DevChain, FiberRpc, FileSignerStore, FixtureAuthorization, HttpFiberRpc,
@@ -143,7 +143,7 @@ impl TrustedChain {
         anyhow::bail!("wallet lock is absent from the trusted dep-group");
     }
 
-    async fn confirmed_commitment(&self, outpoint: &OutPoint) -> Result<Transaction> {
+    async fn confirmed_tx(&self, outpoint: &OutPoint) -> Result<Transaction> {
         ensure!(
             outpoint.index() == 0u32.pack(),
             "expected the commitment output"
@@ -171,11 +171,60 @@ impl TrustedChain {
             tx.hash == hash && packed.calc_tx_hash() == outpoint.tx_hash(),
             "CKB returned a different commitment transaction"
         );
-        ensure!(
-            packed.raw().cell_deps().into_iter().collect::<Vec<_>>() == self.funding_deps,
-            "commitment dependencies differ from the approved funding dependencies"
-        );
         Ok(packed)
+    }
+
+    async fn walk_lineage(
+        &self,
+        outpoint: &OutPoint,
+        matcher: impl Fn(&Transaction) -> bool,
+    ) -> Result<Transaction> {
+        ensure!(
+            outpoint.index() == 0u32.pack(),
+            "commitment must be output zero"
+        );
+        let mut current = outpoint.clone();
+        let base_settlement_deps = &self.settlement_deps[..2];
+        for _ in 0..16 {
+            let tx = self.confirmed_tx(&current).await?;
+            let deps: Vec<_> = tx.raw().cell_deps().into_iter().collect();
+            if deps == self.funding_deps {
+                ensure!(matcher(&tx), "commitment does not match the wallet recovery record");
+                return Ok(tx);
+            }
+            ensure!(
+                base_settlement_deps.iter().all(|dep| deps.contains(dep)),
+                "descendant commitment dependencies differ from approved settlement dependencies"
+            );
+            let output = tx
+                .raw()
+                .outputs()
+                .get(0)
+                .context("descendant settlement missing commitment output")?;
+            let parent = tx
+                .raw()
+                .inputs()
+                .get(0)
+                .context("descendant settlement missing commitment input")?
+                .previous_output();
+            ensure!(
+                parent.index() == 0u32.pack(),
+                "ancestor commitment must be output zero"
+            );
+            let parent_tx = self.confirmed_tx(&parent).await?;
+            let parent_output = parent_tx
+                .raw()
+                .outputs()
+                .get(0)
+                .context("ancestor commitment missing output zero")?;
+            ensure!(
+                output.lock().code_hash() == parent_output.lock().code_hash()
+                    && output.lock().hash_type() == parent_output.lock().hash_type(),
+                "descendant commitment lock differs from ancestor"
+            );
+            current = parent;
+        }
+        anyhow::bail!("commitment lineage exceeded maximum depth")
     }
 }
 
@@ -190,15 +239,9 @@ impl ChainVerifier for TrustedChain {
         source: Hash256,
         outpoint: &OutPoint,
     ) -> Result<(), SignerError> {
-        let commitment = self
-            .confirmed_commitment(outpoint)
+        self.walk_lineage(outpoint, |tx| commitment_matches(tx, source))
             .await
             .map_err(|error| SignerError::InvalidContent(format!("independent CKB: {error:#}")))?;
-        if !commitment_matches(&commitment, source) {
-            return Err(SignerError::InvalidContent(
-                "commitment does not match the wallet recovery record".into(),
-            ));
-        }
         Ok(())
     }
 
@@ -224,7 +267,8 @@ struct Claim {
     request_id: Hash256,
     transaction: ckb_jsonrpc_types::Transaction,
     destination: ckb_jsonrpc_types::Script,
-    funding_input: ckb_jsonrpc_types::OutPoint,
+    #[serde(default)]
+    funding_input: Option<ckb_jsonrpc_types::OutPoint>,
     max_fee: u64,
 }
 
@@ -233,6 +277,8 @@ struct Wallet {
     secret: [u8; 32],
     rpc: HttpFiberRpc,
     agent: Option<Agent<HttpFiberRpc, FileSignerStore>>,
+    tenant_token: Option<String>,
+    bindings: HashMap<Hash256, ChannelKeyId>,
     chain: Option<(OpeningNetwork, TrustedChain)>,
 }
 
@@ -269,6 +315,8 @@ impl Wallet {
             secret,
             rpc,
             agent: Some(agent),
+            tenant_token: None,
+            bindings: HashMap::new(),
             chain: None,
         })
     }
@@ -344,7 +392,13 @@ impl Wallet {
             return Ok(Value::Null);
         }
         if operation == "claim" {
-            return self.claim(serde_json::from_value(value.clone())?).await;
+            return self.claim(serde_json::from_value(value.clone())?, true, false).await;
+        }
+        if operation == "prepare_claim" {
+            return self.claim(serde_json::from_value(value.clone())?, false, false).await;
+        }
+        if operation == "check_claim_only" {
+            return self.claim(serde_json::from_value(value.clone())?, false, true).await;
         }
         let agent = self
             .agent
@@ -353,9 +407,11 @@ impl Wallet {
         match operation {
             "initialize" => {
                 agent.initialize().await?;
+                let token = agent.tenant_token()?;
+                self.tenant_token = Some(token.clone());
                 let material = agent.prepare_channel().await?;
                 Ok(json!({
-                    "tenant_token": agent.tenant_token()?,
+                    "tenant_token": token,
                     "tenant_id": agent.tenant_id().as_str(),
                     "channel_open_signer_material": fiber_lsp_sdk::json::open_material_to_rpc(&material)
                 }))
@@ -373,7 +429,25 @@ impl Wallet {
                 agent
                     .wait_for_opening_commitment(opened.channel_id.into())
                     .await?;
+                let channel_id: Hash256 = opened.channel_id.into();
+                if let Some(key_id) = agent.binding(channel_id) {
+                    self.bindings.insert(channel_id, key_id);
+                }
                 Ok(serde_json::to_value(opened)?)
+            }
+            "handle_unapproved_watchtower" => {
+                let channel_id = field(&value, "channel_id")?;
+                let status = self
+                    .rpc
+                    .get_watchtower_signing_status(&agent.tenant_token()?, channel_id)
+                    .await?;
+                match agent
+                    .handle_event(SubscriptionEvent::WatchtowerSigning(Box::new(status)))
+                    .await
+                {
+                    Ok(()) => Ok(json!({"handled": true})),
+                    Err(error) => Ok(json!({"handled": false, "error": format!("{error:#}")})),
+                }
             }
             "poll" => {
                 let channel_id = field(&value, "channel_id")?;
@@ -430,11 +504,25 @@ impl Wallet {
         }
     }
 
-    async fn claim(&mut self, claim: Claim) -> Result<Value> {
-        let agent = self.agent.take().context("wallet claim already started")?;
-        let key_id = agent.binding(claim.channel_id).context("unknown channel")?;
-        let token = agent.tenant_token()?;
-        drop(agent);
+    async fn claim(&mut self, claim: Claim, submit: bool, check_only: bool) -> Result<Value> {
+        if let Some(agent) = self.agent.take() {
+            if self.tenant_token.is_none() {
+                self.tenant_token = Some(agent.tenant_token()?);
+            }
+            if let Some(key_id) = agent.binding(claim.channel_id) {
+                self.bindings.insert(claim.channel_id, key_id);
+            }
+            drop(agent);
+        }
+        let key_id = self
+            .bindings
+            .get(&claim.channel_id)
+            .copied()
+            .context("unknown channel")?;
+        let token = self
+            .tenant_token
+            .clone()
+            .context("wallet is not initialized")?;
         // Only one owner has the wallet store open while the SDK updates its signer state.
         let root = RootSigner::open(
             RootKey::import(self.secret)?,
@@ -461,32 +549,49 @@ impl Wallet {
         );
         let tx: Transaction = claim.transaction.clone().into();
         let inputs: Vec<_> = tx.raw().inputs().into_iter().collect();
-        let funding_input: OutPoint = claim.funding_input.into();
-        ensure!(
-            inputs.len() == 2 && inputs[1].previous_output() == funding_input,
-            "expected the approved wallet input"
-        );
         let destination: Script = claim.destination.into();
-        chain.check_wallet_dep(&destination).await?;
-        let commitment_input = inputs[0].previous_output();
+        let commitment_input = inputs
+            .first()
+            .context("claim transaction missing commitment input")?
+            .previous_output();
         let commitment = chain.live_cell(&commitment_input).await?;
         ensure!(
             commitment.output.type_().to_opt() == chain.udt,
             "commitment asset differs from the trusted wallet configuration"
         );
-        let reserve = chain.live_cell(&funding_input).await?;
-        ensure!(
-            reserve.output.lock() == destination,
-            "wallet input lock mismatch"
-        );
-        ensure!(
-            reserve.output.type_().is_none() && reserve.data.is_empty(),
-            "wallet input is not plain CKB"
-        );
         let commitment_capacity: u64 = commitment.output.capacity().unpack();
-        let input_capacity = commitment_capacity
-            .checked_add(reserve.output.capacity().unpack())
-            .context("input capacity overflow")?;
+        let (input_capacity, additional_inputs, cell_deps) =
+            if let Some(funding_outpoint) = claim.funding_input {
+                let funding_input: OutPoint = funding_outpoint.into();
+                ensure!(
+                    inputs.len() == 2 && inputs[1].previous_output() == funding_input,
+                    "expected the approved wallet input"
+                );
+                chain.check_wallet_dep(&destination).await?;
+                let reserve = chain.live_cell(&funding_input).await?;
+                ensure!(
+                    reserve.output.lock() == destination,
+                    "wallet input lock mismatch"
+                );
+                ensure!(
+                    reserve.output.type_().is_none() && reserve.data.is_empty(),
+                    "wallet input is not plain CKB"
+                );
+                let total = commitment_capacity
+                    .checked_add(reserve.output.capacity().unpack())
+                    .context("input capacity overflow")?;
+                (total, vec![funding_input], chain.settlement_deps.clone())
+            } else {
+                ensure!(
+                    inputs.len() == 1,
+                    "self-funded claim must have only the commitment input"
+                );
+                let mut deps = chain.settlement_deps[..2].to_vec();
+                if chain.udt.is_some() && chain.settlement_deps.len() > 2 {
+                    deps.push(chain.settlement_deps[2].clone());
+                }
+                (commitment_capacity, vec![], deps)
+            };
         let fee = tx
             .raw()
             .outputs()
@@ -500,20 +605,25 @@ impl Wallet {
             "fee exceeds wallet authorization"
         );
         let signer = session.open_channel(key_id).await?;
-        let confirmed = chain.confirmed_commitment(&commitment_input).await?;
-        let source = signer
-            .recovery_records()
-            .await?
+        let records = signer.recovery_records().await?;
+        let root_commitment = chain
+            .walk_lineage(&commitment_input, |candidate| {
+                records
+                    .iter()
+                    .any(|record| commitment_matches(candidate, record.reference.tx_hash))
+            })
+            .await?;
+        let source = records
             .into_iter()
-            .find(|record| commitment_matches(&confirmed, record.reference.tx_hash))
+            .find(|record| commitment_matches(&root_commitment, record.reference.tx_hash))
             .context("commitment is missing from the wallet recovery records")?;
         let authorization = OnchainSpendAuthorization {
             source: source.reference,
             destination,
             fee_sponsor_lock: None,
             fee,
-            additional_inputs: vec![funding_input],
-            cell_deps: chain.settlement_deps.clone(),
+            additional_inputs,
+            cell_deps,
         };
         let ProcessOutcome::NeedConfirmation(pending) = session
             .handle_external_funding_watchtower_status(
@@ -528,6 +638,9 @@ impl Wallet {
         else {
             anyhow::bail!("watchtower request was not prepared");
         };
+        if check_only {
+            return Ok(json!({"prepared": true, "fee": fee}));
+        }
         let SubmitParams::Watchtower(params) = session
             .confirm_external_funding_onchain(pending, chain, now_ms()?)
             .await?
@@ -535,12 +648,21 @@ impl Wallet {
             anyhow::bail!("SDK returned the wrong signature type");
         };
         let submitted: Transaction = params.signed_transaction.clone().into();
-        let signature = serde_json::to_value(&params)?["signature"].clone();
+        let params_json = serde_json::to_value(&params)?;
+        let signature = params_json["signature"].clone();
+        let tx_hash = format!("{:#x}", Hash256::from(submitted.calc_tx_hash()));
+        if !submit {
+            return Ok(json!({
+                "submit_params": params_json,
+                "signature": signature,
+                "tx_hash": tx_hash
+            }));
+        }
         let result = self.rpc.submit_watchtower_signature(&token, params).await?;
         Ok(json!({
             "status": result,
             "signature": signature,
-            "tx_hash": format!("{:#x}", Hash256::from(submitted.calc_tx_hash()))
+            "tx_hash": tx_hash
         }))
     }
 }
