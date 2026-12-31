@@ -1001,6 +1001,126 @@ jobs:
           path: ./report
       - *publish_fnn_coverage
 
+  fiber_test_lsp_signing:
+    needs: prepare
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v3
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v3
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
+
+      - name: Download prepare backup
+        uses: actions/download-artifact@v4
+        with:
+          name: prepare-backup-${{ runner.os }}
+          path: ./
+
+      - name: Extract tarball and restore permissions
+        run: |
+          tar -xzf prepare-backup.tar.gz
+          tar -xzf watchtower-fiber-source.tar.gz
+
+      - name: Run fiber_test_demo
+        run: make fiber_test_demo FIBER_TEST_DEMO="test_cases/fiber/devnet/lsp/test_channel_signing_isolation.py test_cases/fiber/devnet/lsp/test_channel_signing_retry.py test_cases/fiber/devnet/lsp/test_channel_signing_recovery.py"
+
+      - name: Publish reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jfoa-lsp-signing-reports-${{ runner.os }}
+          path: ./report
+      - *publish_fnn_coverage
+
+  fiber_test_lsp_subscriptions:
+    needs: prepare
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v3
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v3
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
+
+      - name: Download prepare backup
+        uses: actions/download-artifact@v4
+        with:
+          name: prepare-backup-${{ runner.os }}
+          path: ./
+
+      - name: Extract tarball and restore permissions
+        run: |
+          tar -xzf prepare-backup.tar.gz
+          tar -xzf watchtower-fiber-source.tar.gz
+
+      - name: Run fiber_test_demo
+        run: make fiber_test_demo FIBER_TEST_DEMO="test_cases/fiber/devnet/lsp/test_signing_subscriptions.py test_cases/fiber/devnet/lsp/test_browser_signing_subscriptions.py test_cases/fiber/devnet/lsp/test_signing_subscription_filters.py"
+
+      - name: Publish reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jfoa-lsp-subscriptions-reports-${{ runner.os }}
+          path: ./report
+      - *publish_fnn_coverage
+
+  fiber_test_lsp_payments:
+    needs: prepare
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v3
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v3
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - *enable_fnn_coverage
+
+      - name: Download prepare backup
+        uses: actions/download-artifact@v4
+        with:
+          name: prepare-backup-${{ runner.os }}
+          path: ./
+
+      - name: Extract tarball and restore permissions
+        run: |
+          tar -xzf prepare-backup.tar.gz
+          tar -xzf watchtower-fiber-source.tar.gz
+
+      - name: Run fiber_test_demo
+        run: make fiber_test_demo FIBER_TEST_DEMO="test_cases/fiber/devnet/lsp/test_tenant_boundaries.py test_cases/fiber/devnet/lsp/test_tenant_payment_queries.py test_cases/fiber/devnet/lsp/test_hosted_invoice_cancellation.py test_cases/fiber/devnet/lsp/test_hosted_outbound_payment.py test_cases/fiber/devnet/lsp/test_delayed_payment_recovery.py test_cases/fiber/devnet/lsp/test_payment_authorization_recovery.py"
+
+      - name: Publish reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jfoa-lsp-payments-reports-${{ runner.os }}
+          path: ./report
+      - *publish_fnn_coverage
+
   rocksdb_coverage_union:
     if: always() && inputs.rocksdb_coverage && needs.prepare.result == 'success'
     needs:
@@ -1024,6 +1144,9 @@ jobs:
       - fiber_test_fnn_cli
       - fiber_test_proxy_tor
       - fiber_test_fake_time
+      - fiber_test_lsp_signing
+      - fiber_test_lsp_subscriptions
+      - fiber_test_lsp_payments
     uses: ./.github/workflows/fiber-coverage.yml
     with:
       measured_jobs: ${{ toJSON(needs) }}
