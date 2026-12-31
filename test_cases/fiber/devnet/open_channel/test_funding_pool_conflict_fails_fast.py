@@ -31,64 +31,83 @@ class TestFundingPoolConflictFailsFast(FiberTest):
 
         self.proxy = CkbRpcProxy(self.node.rpcUrl)
         self.proxy.start()
+        miner_started = False
+        started_fibers = []
+        try:
+            from framework.test_fiber import Fiber
 
-        from framework.test_fiber import Fiber
+            self.fiber1 = Fiber.init_by_port(
+                self.fiber_version,
+                self.account1_private_key,
+                "fiber/node1",
+                "8228",
+                "8227",
+            )
+            self.fiber2 = Fiber.init_by_port(
+                self.fiber_version,
+                self.account2_private_key,
+                "fiber/node2",
+                "8229",
+                "8230",
+            )
+            self.fibers.append(self.fiber1)
+            self.fibers.append(self.fiber2)
 
-        self.fiber1 = Fiber.init_by_port(
-            self.fiber_version,
-            self.account1_private_key,
-            "fiber/node1",
-            "8228",
-            "8227",
-        )
-        self.fiber2 = Fiber.init_by_port(
-            self.fiber_version,
-            self.account2_private_key,
-            "fiber/node2",
-            "8229",
-            "8230",
-        )
-        self.fibers.append(self.fiber1)
-        self.fibers.append(self.fiber2)
+            from framework.helper.udt_contract import UdtContract, issue_udt_tx
+            from framework.basic_fiber import XUDT_TX_HASH
 
-        from framework.helper.udt_contract import UdtContract, issue_udt_tx
-        from framework.basic_fiber import XUDT_TX_HASH
+            self.udtContract = UdtContract(XUDT_TX_HASH, 0)
+            deploy_hash, deploy_index = self.udtContract.get_deploy_hash_and_index()
 
-        self.udtContract = UdtContract(XUDT_TX_HASH, 0)
-        deploy_hash, deploy_index = self.udtContract.get_deploy_hash_and_index()
+            self.node.getClient().clear_tx_pool()
+            for i in range(5):
+                self.Miner.miner_with_version(self.node, "0x0")
+            tx_hash = issue_udt_tx(
+                self.udtContract,
+                self.node.rpcUrl,
+                self.fiber1.account_private,
+                self.fiber1.account_private,
+                1000 * 100000000,
+            )
+            self.Miner.miner_until_tx_committed(self.node, tx_hash)
+            self.node.start_miner()
+            miner_started = True
 
-        self.node.getClient().clear_tx_pool()
-        for i in range(5):
-            self.Miner.miner_with_version(self.node, "0x0")
-        tx_hash = issue_udt_tx(
-            self.udtContract,
-            self.node.rpcUrl,
-            self.fiber1.account_private,
-            self.fiber1.account_private,
-            1000 * 100000000,
-        )
-        self.Miner.miner_until_tx_committed(self.node, tx_hash)
-        self.node.start_miner()
+            update_config = {
+                "ckb_rpc_url": self.proxy.url,
+                "ckb_udt_whitelist": True,
+                "xudt_script_code_hash": self.Contract.get_ckb_contract_codehash(
+                    deploy_hash, deploy_index, True, self.node.rpcUrl
+                ),
+                "xudt_cell_deps_tx_hash": deploy_hash,
+                "xudt_cell_deps_index": deploy_index,
+            }
+            update_config.update(self.start_fiber_config)
 
-        update_config = {
-            "ckb_rpc_url": self.proxy.url,
-            "ckb_udt_whitelist": True,
-            "xudt_script_code_hash": self.Contract.get_ckb_contract_codehash(
-                deploy_hash, deploy_index, True, self.node.rpcUrl
-            ),
-            "xudt_cell_deps_tx_hash": deploy_hash,
-            "xudt_cell_deps_index": deploy_index,
-        }
-        update_config.update(self.start_fiber_config)
+            self.fiber1.prepare(update_config=update_config)
+            started_fibers.append(self.fiber1)
+            self.fiber1.start(fnn_log_level=self.fnn_log_level)
+            self.fiber2.prepare(update_config=update_config)
+            started_fibers.append(self.fiber2)
+            self.fiber2.start(fnn_log_level=self.fnn_log_level)
 
-        self.fiber1.prepare(update_config=update_config)
-        self.fiber1.start(fnn_log_level=self.fnn_log_level)
-        self.fiber2.prepare(update_config=update_config)
-        self.fiber2.start(fnn_log_level=self.fnn_log_level)
-
-        self.fiber1.connect_peer(self.fiber2)
-        time.sleep(1)
-        self.logger.debug(f"\nSetting up method: {method.__name__}")
+            self.fiber1.connect_peer(self.fiber2)
+            time.sleep(1)
+            self.logger.debug(f"\nSetting up method: {method.__name__}")
+        except Exception:
+            self._cleanup_fibers(
+                started_fibers, clean_dirs=self.fibers, suppress_errors=True
+            )
+            if miner_started:
+                try:
+                    self.node.stop_miner()
+                except Exception as err:
+                    self.logger.error("setup_method stop_miner failed: %s", err)
+            try:
+                self.proxy.stop()
+            except Exception as err:
+                self.logger.error("setup_method proxy.stop failed: %s", err)
+            raise
 
     def teardown_method(self, method):
         proxy = getattr(self, "proxy", None)

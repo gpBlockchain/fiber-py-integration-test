@@ -24,7 +24,9 @@ class TestForceCloseFulfillP2(FiberTest):
         fiber.start(fnn_log_level=self.fnn_log_level)
         time.sleep(3)
 
-    def _get_tlc_status(self, fiber, remote_pubkey, channel_id, payment_hash):
+    def _get_channel_and_tlc_status(
+        self, fiber, remote_pubkey, channel_id, payment_hash
+    ):
         channels = fiber.get_client().list_channels(
             {"pubkey": remote_pubkey, "include_closed": True}
         )["channels"]
@@ -33,22 +35,26 @@ class TestForceCloseFulfillP2(FiberTest):
                 continue
             for tlc in channel.get("pending_tlcs", []):
                 if tlc["payment_hash"] == payment_hash:
-                    return tlc["status"]
-        raise AssertionError(f"TLC {payment_hash} not found in channel {channel_id}")
+                    return channel, tlc["status"]
+            return channel, None
+        raise AssertionError(f"Channel {channel_id} not found")
 
     def _assert_sender_remote_removed(self, sender, receiver, channel_id, payment_hash):
-        status = self._get_tlc_status(
+        channel, status = self._get_channel_and_tlc_status(
             sender, receiver.get_pubkey(), channel_id, payment_hash
         )
-        assert status == {"Outbound": "RemoteRemoved"}
+        assert channel["state"]["state_name"] in ("ShuttingDown", "Closed"), channel
+        # nervosnetwork/fiber#1893 omits TLCs from pending_tlcs once removal is applied.
+        assert status in (None, {"Outbound": "RemoteRemoved"}), (status, channel)
 
     def _assert_receiver_local_removed(
         self, receiver, sender, channel_id, payment_hash
     ):
-        status = self._get_tlc_status(
+        channel, status = self._get_channel_and_tlc_status(
             receiver, sender.get_pubkey(), channel_id, payment_hash
         )
-        assert status == {"Inbound": "LocalRemoved"}
+        assert channel["state"]["state_name"] in ("ShuttingDown", "Closed"), channel
+        assert status in (None, {"Inbound": "LocalRemoved"}), (status, channel)
 
     def _assert_success_and_paid(self, payer, payee, payment_hash):
         payment = payer.get_client().get_payment({"payment_hash": payment_hash})

@@ -147,7 +147,7 @@ class TestWatchTower(FiberTest):
                 "pubkey": self.fiber2.get_pubkey(),
                 "funding_amount": hex(200 * 100000000),
                 "public": True,
-                "commitment_fee_rate": hex(1000000),
+                "commitment_fee_rate": hex(100000),
             }
         )
 
@@ -220,8 +220,8 @@ class TestWatchTower(FiberTest):
                     - after_udt_balances[i]["chain"]["ckb"]
                 }
             )
-        assert results[0]["ckb"] > 400000
-        assert results[0]["ckb"] < 500000
+        assert results[0]["ckb"] > 40000
+        assert results[0]["ckb"] < 60000
         assert results[1]["ckb"] < 10000
 
     def test_node2_shutdown_when_open_and_node1_split_tx(self):

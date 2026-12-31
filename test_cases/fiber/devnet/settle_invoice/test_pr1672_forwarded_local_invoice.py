@@ -208,22 +208,9 @@ class TestForwardedLocalInvoice(SharedFiberTest):
         self.fiber3.get_client().cancel_invoice({"payment_hash": payment_hash})
         self.wait_invoice_state(self.fiber3, payment_hash, "Cancelled", timeout=120)
         self.wait_payment_state(self.fiber1, payment_hash, "Failed", timeout=120)
-        # 失败 TLC 可作为确认移除记录保留在 pending_tlcs；等待 RemoveAckConfirmed，而非列表清空。
-        removed_incoming = self._wait_tlc(
-            self.fiber2,
-            self.channel_ab,
-            payment_hash,
-            {"Inbound": "RemoveAckConfirmed"},
-        )
-        removed_outgoing = self._wait_tlc(
-            self.fiber2,
-            self.channel_bc,
-            payment_hash,
-            {"Outbound": "RemoveAckConfirmed"},
-        )
-        # 必须是取消前记录的两跳 TLC，不能拿另一轮尝试或其他付款的终态替代。
-        assert removed_incoming["id"] == incoming["id"]
-        assert removed_outgoing["id"] == outgoing["id"]
+        # nervosnetwork/fiber#1893 之后，已本地应用移除的失败 TLC 不再留在 pending_tlcs 中。
+        self._wait_tlc_gone(self.fiber2, self.channel_ab, payment_hash, incoming["id"])
+        self._wait_tlc_gone(self.fiber2, self.channel_bc, payment_hash, outgoing["id"])
 
         # 失败原因应是取消而非超时；付款方未得到原像，B 自己的发票仍为 Open。
         payment = self.fiber1.get_client().get_payment({"payment_hash": payment_hash})
@@ -238,13 +225,17 @@ class TestForwardedLocalInvoice(SharedFiberTest):
         b_up = self._channel(self.fiber2, self.channel_ab)
         b_down = self._channel(self.fiber2, self.channel_bc)
         c_down = self._channel(self.fiber3, self.channel_bc)
-        # 每侧同 hash 只保留本次原 ID，避免额外的同哈希尝试混入结果。
+        # 取消后两跳通道不得再有该 payment_hash 的在途 TLC 或在途余额残留。
         assert [
             t["id"] for t in b_up["pending_tlcs"] if t["payment_hash"] == payment_hash
-        ] == [incoming["id"]]
+        ] == []
         assert [
             t["id"] for t in b_down["pending_tlcs"] if t["payment_hash"] == payment_hash
-        ] == [outgoing["id"]]
+        ] == []
+        assert b_up["offered_tlc_balance"] == "0x0"
+        assert b_up["received_tlc_balance"] == "0x0"
+        assert b_down["offered_tlc_balance"] == "0x0"
+        assert b_down["received_tlc_balance"] == "0x0"
         # 取消不应发生结算转账：B 两侧及 C 的余额均恢复到发送前。
         assert int(b_up["local_balance"], 16) == before["b_up"]
         assert int(b_down["local_balance"], 16) == before["b_down"]

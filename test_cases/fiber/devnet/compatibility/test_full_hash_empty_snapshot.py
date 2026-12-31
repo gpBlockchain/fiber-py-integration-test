@@ -32,6 +32,8 @@ import hashlib
 import socket
 import time
 
+import pytest
+
 from framework.attack_commitment import cached_commitments
 from framework.attack_fnn import LEGACY_COUNTERPARTY_ENV, requires_attack_fnn
 from framework.basic_fiber import COMMIT_LOCK_CODE_HASH
@@ -440,6 +442,13 @@ class TestFullHashEmptySnapshot(P2pFiberTest):
     # 未覆盖/观测限制：没有任何 RPC 暴露 revocation_data 或已存快照，“选的是 S0 而不是 S1”由结果
     #   证明而非读库（见模块 TEST-EVIDENCE 的 limitation）；两个方法都不覆盖 S0 为空以外的快照、
     #   远端强关、以及 S1 自身结算的分支。
+    @pytest.mark.skip(
+        reason=(
+            "Fiber v0.11.0 removed the V1 57-byte legacy channel runtime and refuses "
+            "unclosed V1 channels and v0.9.1 feature negotiation; V2 attack cases "
+            "remain active"
+        )
+    )
     def test_legacy_empty_snapshot_withdrawn_before_pending_s1(self):
         # setup_method opened the channel old-old, then upgraded both stores.
         self._run_empty_snapshot_case("legacy")

@@ -99,17 +99,26 @@ class FiberCchTest(FiberTest):
         super().setup_method(method)
         if cls.debug == True:
             return
-        cls.fiber1.stop()
-        # lnd_cert_path: {{ cch_lnd_cert_path | default("../../lnd/node1/tls.cert") }}
-        # lnd_rpc_url: {{ cch_lnd_rpc_url | default("https://localhost:10009") }}
-        cls.fiber1.prepare(
-            update_config={
-                "cch": True,
-                "cch_lnd_cert_path": f"{cls.LNDs[0].tmp_path}/tls.cert",
-                "cch_lnd_rpc_url": f"https://localhost:{cls.LNDs[0].rpc_port}",
-            }
-        )
-        cls.fiber1.start()
+        try:
+            cls.fiber1.stop()
+            # lnd_cert_path: {{ cch_lnd_cert_path | default("../../lnd/node1/tls.cert") }}
+            # lnd_rpc_url: {{ cch_lnd_rpc_url | default("https://localhost:10009") }}
+            cls.fiber1.prepare(
+                update_config={
+                    "cch": True,
+                    "cch_lnd_cert_path": f"{cls.LNDs[0].tmp_path}/tls.cert",
+                    "cch_lnd_rpc_url": f"https://localhost:{cls.LNDs[0].rpc_port}",
+                }
+            )
+            cls.fiber1.start()
+        except Exception:
+            if not cls.debug and not cls.first_debug:
+                cls._cleanup_fibers(cls.fibers, suppress_errors=True)
+                try:
+                    cls.node.stop_miner()
+                except Exception as err:
+                    cls.logger.error("CCH setup_method stop_miner failed: %s", err)
+            raise
 
     def start_new_lnd(self):
         if self.debug:

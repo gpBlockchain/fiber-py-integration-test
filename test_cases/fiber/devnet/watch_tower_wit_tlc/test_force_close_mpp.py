@@ -150,7 +150,10 @@ class TestForceCloseMpp(FiberTest):
         self.wait_payment_state(self.fiber1, payment_hash, "Success", timeout=360)
         self.wait_invoice_state(fiber3, payment_hash, "Paid", timeout=360)
 
-        expected = ({"Outbound": "RemoteRemoved"}, {"Inbound": "LocalRemoved"})
+        # nervosnetwork/fiber#1893 omits TLCs from pending_tlcs once local removal
+        # is applied; accept either omitted (None) or RemoteRemoved/LocalRemoved.
+        sender_expected = (None, {"Outbound": "RemoteRemoved"})
+        receiver_expected = (None, {"Inbound": "LocalRemoved"})
         for _ in range(120):
             observed = {
                 channel_id: (
@@ -169,7 +172,11 @@ class TestForceCloseMpp(FiberTest):
                 )
                 for channel_id in channel_ids
             }
-            if all(statuses == expected for statuses in observed.values()):
+            if all(
+                sender_status in sender_expected
+                and receiver_status in receiver_expected
+                for sender_status, receiver_status in observed.values()
+            ):
                 break
             time.sleep(1)
         else:
@@ -191,26 +198,36 @@ class TestForceCloseMpp(FiberTest):
         self.wait_invoice_state(fiber3, payment_hash, "Paid", timeout=360)
         self.wait_payment_state(self.fiber1, payment_hash, "Success", timeout=360)
 
-        sender_removed = 0
-        receiver_removed = 0
-        for channel_id in channel_ids:
-            if self._find_tlc_status(
-                self.fiber1,
-                self.fiber2.get_pubkey(),
-                channel_id,
-                payment_hash,
-            ) == {"Outbound": "RemoteRemoved"}:
-                sender_removed += 1
-            if self._find_tlc_status(
-                self.fiber2,
-                self.fiber1.get_pubkey(),
-                channel_id,
-                payment_hash,
-            ) == {"Inbound": "LocalRemoved"}:
-                receiver_removed += 1
+        def _channel_state(fiber, remote, cid):
+            for channel in fiber.get_client().list_channels(
+                {"pubkey": remote.get_pubkey(), "include_closed": True}
+            )["channels"]:
+                if channel["channel_id"] == cid:
+                    return channel["state"]["state_name"]
+            return None
 
-        assert sender_removed == 1
-        assert receiver_removed == 1
+        assert _channel_state(self.fiber2, self.fiber1, force_closed_channel) in (
+            "ShuttingDown",
+            "Closed",
+        )
+        assert (
+            _channel_state(self.fiber1, self.fiber2, offchain_channel) == "ChannelReady"
+        )
+        assert (
+            _channel_state(self.fiber2, self.fiber1, offchain_channel) == "ChannelReady"
+        )
+        assert self._find_tlc_status(
+            self.fiber1,
+            self.fiber2.get_pubkey(),
+            force_closed_channel,
+            payment_hash,
+        ) in (None, {"Outbound": "RemoteRemoved"})
+        assert self._find_tlc_status(
+            self.fiber2,
+            self.fiber1.get_pubkey(),
+            force_closed_channel,
+            payment_hash,
+        ) in (None, {"Inbound": "LocalRemoved"})
         assert (
             self._find_tlc_status(
                 self.fiber1,
@@ -258,15 +275,15 @@ class TestForceCloseMpp(FiberTest):
 
         self.wait_invoice_state(fiber3, payment_hash, "Paid", timeout=360)
         self.wait_payment_state(self.fiber1, payment_hash, "Success", timeout=360)
-        assert self._get_tlc_status(
+        assert self._find_tlc_status(
             self.fiber1,
             self.fiber2.get_pubkey(),
             force_closed_channel,
             payment_hash,
-        ) == {"Outbound": "RemoteRemoved"}
-        assert self._get_tlc_status(
+        ) in (None, {"Outbound": "RemoteRemoved"})
+        assert self._find_tlc_status(
             self.fiber2,
             self.fiber1.get_pubkey(),
             force_closed_channel,
             payment_hash,
-        ) == {"Inbound": "LocalRemoved"}
+        ) in (None, {"Inbound": "LocalRemoved"})

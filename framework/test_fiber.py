@@ -188,6 +188,8 @@ class Fiber:
         # counterparty switches); applied by start().
         self.extra_env = {}
         self._coverage_child = None
+        self._process = None
+        self.pid = None
         self.tmp_path = f"{get_tmp_path()}/{tmp_path}"
         self.fiber_config_path = f"{self.tmp_path}/config.yml"
         self.client = FiberRPCClient(f"http://{config['rpc_listening_addr']}")
@@ -327,6 +329,7 @@ class Fiber:
         log_path = f"{self.tmp_path}/node.log"
         with open(log_path, "a") as log:
             process = self.spawn_fnn(command, env, stdout=log, stderr=subprocess.STDOUT)
+        self._process = process
         self.pid = process.pid
         # wait rpc port open (real monotonic timeout, not business time)
         try:
@@ -340,6 +343,13 @@ class Fiber:
         except (TimeoutError, RuntimeError):
             if self._coverage_child:
                 self.stop()
+            elif process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
             raise
         print("start fiber client ")
 
@@ -372,6 +382,20 @@ class Fiber:
     def stop(self):
         if self._coverage_child:
             self._stop_coverage_child(force=False)
+            self._process = None
+            return
+        process = self._process
+        self._process = None
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+            wait_for_port(self.rpc_port, timeout=30, open=False)
+            self._wait_store_lock_released()
             return
         run_command(
             "kill $(lsof -i:" + self.rpc_port + " | grep LISTEN | awk '{print $2}')",
@@ -406,6 +430,15 @@ class Fiber:
     def force_stop(self):
         if self._coverage_child:
             self._stop_coverage_child(force=True)
+            self._process = None
+            return
+        process = self._process
+        self._process = None
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            wait_for_port(self.rpc_port, timeout=30, open=False)
             return
         # run_command(f"kill -9 $(lsof -t -i:{self.rpc_port} | head -1)", False)
         run_command(

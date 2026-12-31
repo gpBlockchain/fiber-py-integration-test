@@ -162,6 +162,8 @@ def start_with_confirm(
             proc = fiber.spawn_fnn(cmd, env, **streams)
         else:
             proc = subprocess.Popen(cmd, env=env, **streams)
+    fiber._process = proc
+    fiber.pid = getattr(proc, "pid", None)
 
     if proc.stdin is not None:
         try:

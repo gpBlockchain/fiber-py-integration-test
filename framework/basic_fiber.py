@@ -81,27 +81,33 @@ class FiberTest(CkbTest):
             else None
         )
         cls._original_tmp_path_name = framework_config.TMP_PATH
-        if cls.tmp_path_name is not None:
-            framework_config.TMP_PATH = cls.tmp_path_name
+        cls.node = None
+        try:
+            if cls.tmp_path_name is not None:
+                framework_config.TMP_PATH = cls.tmp_path_name
 
-        global ACCOUNT_PRIVATE_KEY_INDEX
-        ACCOUNT_PRIVATE_KEY_INDEX = 0
-        cls.account1_private_key = cls.Config.ACCOUNT_PRIVATE_1
-        cls.account2_private_key = cls.Config.ACCOUNT_PRIVATE_2
-        cls.account1 = cls.Ckb_cli.util_key_info_by_private_key(
-            cls.account1_private_key
-        )
-        cls.account2 = cls.Ckb_cli.util_key_info_by_private_key(
-            cls.account2_private_key
-        )
-        cls.node = cls.CkbNode.init_dev_by_port(
-            cls.CkbNodeConfigPath.CURRENT_TEST,
-            "contract/node",
-            cls.ckb_rpc_port,
-            cls.ckb_p2p_port,
-        )
-        cls.node.virtual_clock = cls.cluster_clock
-        cls._setup_ckb()
+            global ACCOUNT_PRIVATE_KEY_INDEX
+            ACCOUNT_PRIVATE_KEY_INDEX = 0
+            cls.account1_private_key = cls.Config.ACCOUNT_PRIVATE_1
+            cls.account2_private_key = cls.Config.ACCOUNT_PRIVATE_2
+            cls.account1 = cls.Ckb_cli.util_key_info_by_private_key(
+                cls.account1_private_key
+            )
+            cls.account2 = cls.Ckb_cli.util_key_info_by_private_key(
+                cls.account2_private_key
+            )
+            cls.node = cls.CkbNode.init_dev_by_port(
+                cls.CkbNodeConfigPath.CURRENT_TEST,
+                "contract/node",
+                cls.ckb_rpc_port,
+                cls.ckb_p2p_port,
+            )
+            cls.node.virtual_clock = cls.cluster_clock
+            cls._setup_ckb()
+        except Exception:
+            if not cls.debug and not cls.first_debug:
+                cls._cleanup_ckb_class_resources(suppress_errors=True)
+            raise
 
     @classmethod
     def _setup_ckb(cls):
@@ -163,43 +169,134 @@ class FiberTest(CkbTest):
         if self.debug:
             return
             # # issue
-        self.node.getClient().clear_tx_pool()
-        for i in range(5):
-            self.Miner.miner_with_version(self.node, "0x0")
-        tx_hash = issue_udt_tx(
-            self.udtContract,
-            self.node.rpcUrl,
-            self.fiber1.account_private,
-            self.fiber1.account_private,
-            1000 * 100000000,
-        )
-        self.Miner.miner_until_tx_committed(self.node, tx_hash)
-        self.node.start_miner()
-        # deploy fiber
-        # start 2 fiber with xudt
-        update_config = {
-            "ckb_rpc_url": self.node.rpcUrl,
-            "ckb_udt_whitelist": True,
-            "xudt_script_code_hash": self.Contract.get_ckb_contract_codehash(
-                deploy_hash, deploy_index, True, self.node.rpcUrl
-            ),
-            "xudt_cell_deps_tx_hash": deploy_hash,
-            "xudt_cell_deps_index": deploy_index,
-        }
-        update_config.update(self.start_fiber_config)
+        miner_started = False
+        started_fibers = []
+        try:
+            self.node.getClient().clear_tx_pool()
+            for i in range(5):
+                self.Miner.miner_with_version(self.node, "0x0")
+            tx_hash = issue_udt_tx(
+                self.udtContract,
+                self.node.rpcUrl,
+                self.fiber1.account_private,
+                self.fiber1.account_private,
+                1000 * 100000000,
+            )
+            self.Miner.miner_until_tx_committed(self.node, tx_hash)
+            self.node.start_miner()
+            miner_started = True
+            # deploy fiber
+            # start 2 fiber with xudt
+            update_config = {
+                "ckb_rpc_url": self.node.rpcUrl,
+                "ckb_udt_whitelist": True,
+                "xudt_script_code_hash": self.Contract.get_ckb_contract_codehash(
+                    deploy_hash, deploy_index, True, self.node.rpcUrl
+                ),
+                "xudt_cell_deps_tx_hash": deploy_hash,
+                "xudt_cell_deps_index": deploy_index,
+            }
+            update_config.update(self.start_fiber_config)
 
-        self.fiber1.prepare(update_config=update_config)
-        self.fiber1.start(fnn_log_level=self.fnn_log_level)
+            self.fiber1.prepare(update_config=update_config)
+            started_fibers.append(self.fiber1)
+            self.fiber1.start(fnn_log_level=self.fnn_log_level)
 
-        self.fiber2.prepare(update_config=update_config)
-        self.fiber2.start(fnn_log_level=self.fnn_log_level)
-        before_balance1 = self.Ckb_cli.wallet_get_capacity(
-            self.account1["address"]["testnet"], api_url=self.node.getClient().url
-        )
-        self.logger.debug(f"before_balance1:{before_balance1}")
-        self.fiber1.connect_peer(self.fiber2)
-        time.sleep(1)
-        self.logger.debug(f"\nSetting up method:{method.__name__}")
+            self.fiber2.prepare(update_config=update_config)
+            started_fibers.append(self.fiber2)
+            self.fiber2.start(fnn_log_level=self.fnn_log_level)
+            before_balance1 = self.Ckb_cli.wallet_get_capacity(
+                self.account1["address"]["testnet"], api_url=self.node.getClient().url
+            )
+            self.logger.debug(f"before_balance1:{before_balance1}")
+            self.fiber1.connect_peer(self.fiber2)
+            time.sleep(1)
+            self.logger.debug(f"\nSetting up method:{method.__name__}")
+        except Exception:
+            if not self.debug and not self.first_debug:
+                self._cleanup_fibers(
+                    started_fibers,
+                    clean_dirs=self.fibers,
+                    suppress_errors=True,
+                )
+                if miner_started:
+                    try:
+                        self.node.stop_miner()
+                    except Exception as err:
+                        self.logger.error("setup_method stop_miner failed: %s", err)
+            raise
+
+    @classmethod
+    def _cleanup_fibers(
+        cls,
+        fibers,
+        *,
+        graceful=False,
+        clean_dirs=None,
+        suppress_errors=False,
+    ):
+        errors = []
+        cleaned = set()
+        for fiber in fibers:
+            try:
+                if os.environ.get("FIBER_COVERAGE_RUN") and isinstance(fiber, Fiber):
+                    fiber.stop_after_test()
+                elif graceful:
+                    fiber.stop()
+                else:
+                    fiber.force_stop()
+            except Exception as err:
+                errors.append((fiber, "stop", err))
+            try:
+                fiber.clean()
+                cleaned.add(id(fiber))
+            except Exception as err:
+                errors.append((fiber, "clean", err))
+        for fiber in clean_dirs or ():
+            if id(fiber) in cleaned:
+                continue
+            try:
+                fiber.clean()
+            except Exception as err:
+                errors.append((fiber, "clean", err))
+        if errors:
+            details = "; ".join(
+                f"{getattr(f, 'tmp_path', f)}.{action}: {err}"
+                for f, action, err in errors
+            )
+            if suppress_errors:
+                cls.logger.error("Fiber cleanup failed: %s", details)
+                return
+            raise RuntimeError(f"Fiber cleanup failed: {details}") from errors[0][2]
+
+    @classmethod
+    def _cleanup_ckb_class_resources(cls, *, suppress_errors=False):
+        errors = []
+        node = getattr(cls, "node", None)
+        try:
+            if node is not None:
+                for action in ("stop", "clean"):
+                    try:
+                        getattr(node, action)()
+                    except Exception as err:
+                        errors.append((f"CKB.{action}", err))
+        finally:
+            if cls.tmp_path_name is not None and hasattr(
+                cls, "_original_tmp_path_name"
+            ):
+                framework_config.TMP_PATH = cls._original_tmp_path_name
+            cluster_clock = getattr(cls, "cluster_clock", None)
+            if cluster_clock is not None:
+                try:
+                    cluster_clock.close()
+                except Exception as err:
+                    errors.append(("ClusterClock.close", err))
+        if errors:
+            details = "; ".join(f"{name}: {err}" for name, err in errors)
+            if suppress_errors:
+                cls.logger.error("CKB class cleanup failed: %s", details)
+                return
+            raise RuntimeError(f"CKB class cleanup failed: {details}") from errors[0][1]
 
     def teardown_method(self, method):
         if self.debug:
@@ -207,25 +304,19 @@ class FiberTest(CkbTest):
         if self.first_debug:
             return
         super().teardown_method(method)
-        for fiber in self.fibers:
-            if os.environ.get("FIBER_COVERAGE_RUN") and isinstance(fiber, Fiber):
-                fiber.stop_after_test()
-            else:
-                fiber.force_stop()
-            fiber.clean()
+        self._cleanup_fibers(self.fibers)
 
     @classmethod
     def teardown_class(cls):
-        try:
-            if cls.debug or cls.first_debug:
-                return
-            cls.node.stop()
-            cls.node.clean()
-        finally:
-            if cls.tmp_path_name is not None:
+        if cls.debug or cls.first_debug:
+            if cls.tmp_path_name is not None and hasattr(
+                cls, "_original_tmp_path_name"
+            ):
                 framework_config.TMP_PATH = cls._original_tmp_path_name
-            if cls.cluster_clock is not None:
+            if getattr(cls, "cluster_clock", None) is not None:
                 cls.cluster_clock.close()
+            return
+        cls._cleanup_ckb_class_resources()
 
     def faucet(
         self,

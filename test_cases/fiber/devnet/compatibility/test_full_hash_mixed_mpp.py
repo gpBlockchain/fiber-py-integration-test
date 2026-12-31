@@ -1074,6 +1074,13 @@ class TestMixedVersionMppAdversarial(_MixedVersionAdversarialSupport):
     #   Failed + payment_preimage 为空 + RemoveAckConfirmed 推断，中继持久化的原像库没有 RPC 可读；
     #   未覆盖 xUDT、超过三跳、启用重试的路由（本行前提已排除重试）。
     @requires_attack_fnn
+    @pytest.mark.skip(
+        reason=(
+            "Fiber v0.11.0 removed the V1 57-byte legacy channel runtime and refuses "
+            "unclosed V1 channels and v0.9.1 feature negotiation; V2 attack cases "
+            "remain active"
+        )
+    )
     def test_mixed_version_long_path_fails_upstream(self):
         payer, relay1 = self.fiber1, self.fiber2
         relay2 = self._start_extra("relay2_30", FiberConfigPath.V091_DEV)
@@ -1182,8 +1189,13 @@ class TestMixedVersionMppAdversarial(_MixedVersionAdversarialSupport):
                 tlc_is_terminal(tlc) for tlc in self._tlc_in(relay2, hop3, bad_hash)
             )
             payer_payment = payer.get_client().get_payment({"payment_hash": bad_hash})
+            # nervosnetwork/fiber#1893 之后，已本地应用移除的 TLC 会从 pending_tlcs 中省略；
+            # 同时兼容旧节点保留 RemoveAckConfirmed 的情况。
             resolved = all(
-                any(
+                int(self._channel(fiber, channel_id)["offered_tlc_balance"], 16) == 0
+                and int(self._channel(fiber, channel_id)["received_tlc_balance"], 16)
+                == 0
+                and all(
                     tlc["status"] == {direction: "RemoveAckConfirmed"}
                     for tlc in self._tlc_in(fiber, channel_id, bad_hash)
                 )
@@ -1269,6 +1281,13 @@ class TestMixedVersionMppReconciliation(_MixedVersionAdversarialSupport):
 
     # TEST-MAP: H32V2-31
     @requires_attack_fnn
+    @pytest.mark.skip(
+        reason=(
+            "Fiber v0.11.0 removed the V1 57-byte legacy channel runtime and refuses "
+            "unclosed V1 channels and v0.9.1 feature negotiation; V2 attack cases "
+            "remain active"
+        )
+    )
     def test_mixed_version_parts_reconcile_by_own_version(self):
         payer, payee = self.fiber1, self.fiber2
         adversary = self._start_extra(

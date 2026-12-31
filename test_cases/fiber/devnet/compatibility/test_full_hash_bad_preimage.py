@@ -149,6 +149,13 @@ def sha256_hex(preimage_hex):
     return "0x" + hashlib.sha256(raw).hexdigest()
 
 
+# Legacy 57-byte V1 channel runtime was removed in Fiber v0.11.0 (V2-only).
+V1_LEGACY_RUNTIME_REMOVED_REASON = (
+    "Fiber v0.11.0 removed the V1 57-byte legacy channel runtime and refuses "
+    "unclosed V1 channels and v0.9.1 feature negotiation; V2 attack cases remain active"
+)
+
+
 def craft_prefix_only_hash(preimage_hex, algorithm):
     """H = digest(P) with every trailing byte flipped: same 20-byte prefix only."""
     digest = (
@@ -208,17 +215,14 @@ class FullHashBadPreimageFixture(P2pFiberTest):
         "test_relay_received_tlc_fails_after_confirmed_prefix_claim": (
             LEGACY_COUNTERPARTY_ENV
         ),
-        "test_same_prefix_sibling_survives_confirmed_claim": LEGACY_COUNTERPARTY_ENV,
-        "test_exact_no_preimage_offered_tlc_waits_for_expiry": LEGACY_COUNTERPARTY_ENV,
+        "test_same_prefix_sibling_survives_confirmed_claim": None,
+        "test_exact_no_preimage_offered_tlc_waits_for_expiry": None,
         "test_restart_before_failure_notification_rescans_confirmed_claim": (
             LEGACY_COUNTERPARTY_ENV
         ),
         "test_repeated_scan_while_alive_keeps_unrelated_tlc": (LEGACY_COUNTERPARTY_ENV),
     }
-    _OLD_OLD_LEGACY_METHODS = {
-        "test_same_prefix_sibling_survives_confirmed_claim",
-        "test_exact_no_preimage_offered_tlc_waits_for_expiry",
-    }
+    _OLD_OLD_LEGACY_METHODS = set()
 
     @classmethod
     def setup_class(cls):
@@ -1238,21 +1242,25 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
     # directions {received, offered}.
     # TEST-EVIDENCE-END: H32V2-07
     # TEST-MAP: H32V2-07
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_legacy_prefix_only_claim_ckb_hash_received(self):
         """Legacy + ckb_hash，强关端承诺中该条目为 Received。"""
         self._run_legacy_prefix_only_claim("ckb_hash", True)
 
     # TEST-MAP: H32V2-07
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_legacy_prefix_only_claim_ckb_hash_offered(self):
         """Legacy + ckb_hash，强关端承诺中该条目为 Offered。"""
         self._run_legacy_prefix_only_claim("ckb_hash", False)
 
     # TEST-MAP: H32V2-07
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_legacy_prefix_only_claim_sha256_received(self):
         """Legacy + sha256，强关端承诺中该条目为 Received。"""
         self._run_legacy_prefix_only_claim("sha256", True)
 
     # TEST-MAP: H32V2-07
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_legacy_prefix_only_claim_sha256_offered(self):
         """Legacy + sha256，强关端承诺中该条目为 Offered。"""
         self._run_legacy_prefix_only_claim("sha256", False)
@@ -1338,6 +1346,7 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
     #   (H32V2-15); received-side finalization (H32V2-16).
     # TEST-EVIDENCE-END: H32V2-14
     # TEST-MAP: H32V2-14
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_direct_payer_fails_confirmed_prefix_only_claim(self):
         # 前提：对手端不宣告 full hash，通道按 Legacy 布局协商；hold invoice 的 32 字节 hash 只与
         # sha256(preimage) 共享 20 字节前缀；付款走显式单跳路由，不提供重试机会。
@@ -1414,6 +1423,7 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
     # --------------------------------------------------------------- H32V2-15
 
     # TEST-MAP: H32V2-15
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_relay_fails_upstream_before_earliest_expiry(self):
         # Payer -- Victim(router) -- Attacker; the auto-opened channel is downstream.
         payer = self.start_new_fiber(self.generate_account(10000))
@@ -1509,10 +1519,15 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
                     if tlc["payment_hash"] == bad_hash
                 ]
                 upstream_states.append([direction, states])
+            # nervosnetwork/fiber#1893 之后，已本地应用移除的 TLC 会从 pending_tlcs 中省略；
+            # 同时兼容旧节点保留 RemoveAckConfirmed 的情况。
             upstream_resolved = all(
-                states
+                int(channel["offered_tlc_balance"], 16) == 0
+                and int(channel["received_tlc_balance"], 16) == 0
                 and all(state == {direction: "RemoveAckConfirmed"} for state in states)
-                for direction, states in upstream_states
+                for channel, (direction, states) in zip(
+                    upstream_channels, upstream_states
+                )
             )
             if (
                 downstream_terminal
@@ -1602,6 +1617,7 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
     # 未覆盖：V1 承诺布局、xUDT 资产、MPP 分片、多跳（>2 跳）、到期路径；本方法也不校验
     # 已花链上资金的追回（对端已实际取得该资金）。
     # TEST-MAP: H32V2-16
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_relay_received_tlc_fails_after_confirmed_prefix_claim(self):
         victim = self.victim
         counterparty = self.attacker
@@ -1751,28 +1767,30 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
     # --------------------------------------------------------------- H32V2-17
 
     # TEST-EVIDENCE-BEGIN: H32V2-17
-    # Evidence | mapped | Two stock v0.9.1 peers prebuild one restored Legacy channel;
-    # one same-20-byte-prefix pair (A has the real
-    # full-hash-correct preimage, B has none, distinct TLC ids). A is settled on chain through the
-    # receiver's watchtower: the strict 85-byte/20-byte Legacy witness lists both TLCs and unlocks
-    # only A's entry. Covered outcomes: A's payment becomes Success with the correct preimage
-    # (full-hash-correct old record), while bounded watchtower rounds leave B's TLC unremoved, B's
-    # payment Inflight with no preimage and B's invoice Received (the prefix-shared record must not
-    # resolve the sibling in either direction). The prefix-store branches with no preimage / bad
-    # preimage / only a locally-known preimage are not observable through any RPC, see module
+    # Evidence | mapped | V2 channel (58-byte commitment lock args ending in 0x01)
+    # between CURRENT_DEV and ATTACK_FULL_HASH_DEV; one same-20-byte-prefix pair
+    # (A has the real full-hash-correct preimage, B has none, distinct TLC ids).
+    # A is settled on chain through the receiver's watchtower: the 97-byte/32-byte
+    # V2 witness lists both TLCs and unlocks only A's entry. Covered outcomes: A's
+    # payment becomes Success with the correct preimage, while bounded watchtower
+    # rounds leave B's TLC unremoved, B's payment Inflight with no preimage and B's
+    # invoice Received (the prefix-shared record must not resolve the sibling in
+    # either direction). The prefix-store branches with no preimage / bad preimage /
+    # only a locally-known preimage are not observable through any RPC, see module
     # docstring.
     # TEST-EVIDENCE-END: H32V2-17
     # H32V2-17 评审行（reviews/full-payment-hash-settlement-v2.md，SPEC-11）覆盖多个分支，
     # 本方法对应其中的“完整 hash 正确则可 fulfill”与“同前缀其他目标不被误处理”两项：
-    #   场景：同通道内两笔 TLC 前 20 字节相同但完整 hash 不同；分别只有旧 prefix-keyed 记录。
-    #   预期：旧记录只有完整 hash 正确时才可 fulfill，同前缀的其他目标不被成功或失败处理。
-    #   防止：为消除悬挂而误杀未被精确消费的 TLC。
+    #   场景：同通道内两笔 TLC 前 20 字节相同但完整 hash 不同；仅 A 持有完整原像。
+    #   预期：完整 hash 正确的 A 正常 fulfill，同前缀的其他目标 B 不被成功或失败处理。
+    #   防止：为消除悬挂而误杀未被精确消费的 TLC，或按 20 字节前缀把 A 的结算串到 B。
     # 证明点与断言的对应关系：
     #   证明点 1（前缀碰撞前提成立）：hash_a 与 hash_b 完整值不同、20 字节前缀相同，且链上两条
     #     目 id 不同，排除“同一笔 TLC 被核对两次”的替代解释。
-    #   证明点 2（版本前提）：本端按 57 字节 Legacy 承诺强关，20 字节前缀匹配语义才有意义。
-    #   证明点 3（精确身份）：链上消费只解锁 A 这一条，B 虽在承诺快照里却未被解锁；若实现仅按
-    #     20 字节前缀匹配，两条目都会命中，A 的消费可能兑付 B。
+    #   证明点 2（V2 版本前提）：本端按 58 字节且末位 0x01 的 V2 承诺强关，witness 按 32 字节
+    #     完整 hash（97 字节条目）解析。
+    #   证明点 3（精确身份）：链上消费只解锁 A 这一条（精确 32 字节 hash），B 虽在承诺快照里却
+    #     未被解锁，A 的消费不得影响同前缀兄弟 B。
     #   证明点 4（完整 hash 正确即成功）：A 付款 Success 且返回的原像就是真实 preimage_a，
     #     对端发票 Paid —— fulfill 由完整 hash 正确性决定。
     #   证明点 5（同前缀目标存续）：B 在多轮有界 watchtower 扫描后仍未被 fulfill 或 fail，
@@ -1815,8 +1833,8 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
         args = bytes.fromhex(
             commitment["outputs"][0]["lock"]["args"].removeprefix("0x")
         )
-        # 证明点 2：Legacy 承诺布局确认后，witness 才按 20 字节 hash 解析。
-        assert_commitment_args(args, "legacy")
+        # 证明点 2：V2 承诺布局（58 字节且末位 0x01）确认后，witness 按 32 字节完整 hash 解析。
+        assert_commitment_args(args, "v1")
         # 结算受承诺延迟约束：与 H32V2-14 / settle_held_channel 同一口径，先推进一个 epoch，
         # 对端才会构造并广播结算（少了这一步交易池始终为空）。
         self.ckb.generate_epochs("0x1", wait_time=0)
@@ -1830,17 +1848,16 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
         claim = self._wait_spend(
             {"tx_hash": commitment["hash"], "index": "0x0"}, "A 的完整原像链上消费"
         )
-        witness = SettlementWitness.from_hex(claim["witnesses"][0], version="legacy")
+        witness = SettlementWitness.from_hex(claim["witnesses"][0], version="v1")
         # 消费证据列出 A 与 B 两条（含金额），证明 B 确实在同一个承诺快照里。
         witness.assert_pending_tlcs(
             [(hash_a, PAYMENT_AMOUNT), (hash_b, PAYMENT_AMOUNT)]
         )
         assert len(witness.unlocks) == 1, witness.unlocks
-        # 唯一解锁必须指向 A 的 20 字节前缀；若实现只按前缀匹配，这条断言把歧义暴露出来。
-        assert (
-            witness.tlcs[witness.unlocks[0].unlock_type].payment_hash
-            == bytes.fromhex(hash_a.removeprefix("0x"))[:20]
-        ), witness.tlcs
+        # 唯一解锁必须指向 A 的完整 32 字节 hash。
+        assert witness.tlcs[
+            witness.unlocks[0].unlock_type
+        ].payment_hash == bytes.fromhex(hash_a.removeprefix("0x")), witness.tlcs
 
         # 证明点 4：A 的完整 hash 与原像相符，必须按真实原像兑现成功。
         # 上链产出的付款/发票终态由 FIBER_ASSERT_ONCHAIN_TLC_QUERY 门控；关时只核对这次消费
@@ -1888,6 +1905,7 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
     # 未覆盖：模块末条 TEST-EVIDENCE 所述——“通知完成后才重启”的第二个重启点未单独执行；
     #   崩溃是停矿后的干净 stop，不是撕裂写；多笔无关 TLC、V1 布局、xUDT、完全 Closed 后重启。
     # TEST-MAP: H32V2-18
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_restart_before_failure_notification_rescans_confirmed_claim(self):
         bad_hash, preimage, unrelated_hash, expiry = (
             self._open_target_and_unrelated_tlcs()
@@ -1954,6 +1972,7 @@ class TestFullHashBadPreimage(FullHashBadPreimageFixture):
     # 未覆盖：与上一个方法相同——本变体不做重启，因此不能替代“通知完成后重启”的独立执行；
     #   多笔无关 TLC、V1 布局、xUDT 亦未覆盖（见模块末条 TEST-EVIDENCE 的 partial/not covered）。
     # TEST-MAP: H32V2-18
+    @pytest.mark.skip(reason=V1_LEGACY_RUNTIME_REMOVED_REASON)
     def test_repeated_scan_while_alive_keeps_unrelated_tlc(self):
         bad_hash, preimage, unrelated_hash, expiry = (
             self._open_target_and_unrelated_tlcs()
@@ -2009,14 +2028,16 @@ class TestFullHashBadPreimageExpiry(FullHashBadPreimageFixture):
     """Isolate the expiry clock jump from all other class-level CKB tests."""
 
     # TEST-EVIDENCE-BEGIN: H32V2-17
-    # Evidence | mapped | Two stock v0.9.1 peers prebuild one restored Legacy channel;
-    # one exact offered TLC whose full 32-byte hash is known
-    # but for which no preimage exists. The victim force-closes its own commitment (on-chain close
-    # reconciliation). Before the expiry: chain median time is still below the TLC expiry, the
-    # payment stays Inflight and the TLC stays present through bounded watchtower rounds (no
-    # immediate failure from the missing preimage). After advancing the chain clock past the
-    # expiry: the payment becomes Failed with no preimage and the offered TLC is closed (SETTLE-04
-    # timeout control). Prefix-store/algorithm-mismatch branches are unobservable, see docstring.
+    # Evidence | mapped | V2 channel (58-byte commitment lock args ending in 0x01)
+    # between CURRENT_DEV and ATTACK_FULL_HASH_DEV; one exact offered TLC whose
+    # full 32-byte hash is known but for which no preimage exists. The victim
+    # force-closes its own commitment (on-chain close reconciliation). Before the
+    # expiry: chain median time is still below the TLC expiry, the payment stays
+    # Inflight and the TLC stays present through bounded watchtower rounds (no
+    # immediate failure from the missing preimage). After advancing the chain clock
+    # past the expiry: the payment becomes Failed with no preimage and the offered
+    # TLC is closed (SETTLE-04 timeout control). Prefix-store/algorithm-mismatch
+    # branches are unobservable, see docstring.
     # TEST-EVIDENCE-END: H32V2-17
     # H32V2-17 评审行（reviews/full-payment-hash-settlement-v2.md，SPEC-11）在本方法对应
     # “普通无原像超时保留到期条件”这一项，作为上一个方法的对照：
@@ -2024,7 +2045,7 @@ class TestFullHashBadPreimageExpiry(FullHashBadPreimageFixture):
     #   预期：无原像不得触发本次新增的立即失败，必须继续遵守 TLC 到期条件，到期后才失败。
     #   防止：把“没有原像”当成“坏原像精确消费”，把未被消费的 TLC 误杀。
     # 证明点与断言的对应关系：
-    #   证明点 1（前提）：TLC 已 Committed 且本端按 57 字节 Legacy 承诺强关，进入链上关闭核对。
+    #   证明点 1（前提）：TLC 已 Committed 且本端按 58 字节 V2 承诺强关，进入链上关闭核对。
     #   证明点 2（到期前不得提前失败）：链中位时间与本地时钟都在到期之前，连续多轮有界
     #     watchtower 扫描中付款保持 Inflight、无原像、TLC 记录仍在 —— 缺失原像本身不是失败证据。
     #   证明点 3（到期后按超时路径收尾）：把链上时钟推过到期后，付款才 Failed 且无原像，
@@ -2052,8 +2073,8 @@ class TestFullHashBadPreimageExpiry(FullHashBadPreimageFixture):
         args = bytes.fromhex(
             commitment["outputs"][0]["lock"]["args"].removeprefix("0x")
         )
-        # 证明点 1：Legacy 承诺布局确认后，进入链上关闭核对。
-        assert_commitment_args(args, "legacy")
+        # 证明点 1：V2 承诺布局（58 字节且末位 0x01）确认后，进入链上关闭核对。
+        assert_commitment_args(args, "v1")
         self._mine_watchtower_rounds(2)
 
         # 证明点 2：Before expiry: the exact TLC is on chain but has no preimage evidence, so the

@@ -13,7 +13,7 @@ fi
 
 STOCK_FIBER_REPOSITORY="${STOCK_FIBER_REPOSITORY:-https://github.com/nervosnetwork/fiber.git}"
 ATTACK_FIBER_REPOSITORY="${ATTACK_FIBER_REPOSITORY:-https://github.com/gpBlockchain/fiber.git}"
-STOCK_FIBER_REF="${STOCK_FIBER_REF:-v0.11.0-rc3}"
+STOCK_FIBER_REF="${STOCK_FIBER_REF:-develop}"
 ATTACK_FIBER_REF="${ATTACK_FIBER_REF:-p2p-tap-v0.11.0-merged}"
 ATTACK_DESTINATION="${ATTACK_DESTINATION:-$ROOT_DIR/download/fiber/attack-full-payment-hash/fnn}"
 PROVENANCE_FILE="${PROVENANCE_FILE:-$ROOT_DIR/download/fiber/provenance.env}"

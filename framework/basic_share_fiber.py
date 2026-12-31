@@ -34,81 +34,94 @@ class SharedFiberTest(FiberTest):
         """
         # 初始化 fiber 环境（从 setup_method 移到这里）
         super(SharedFiberTest, self).setup_class()
-        self.beginNum = hex(self.node.getClient().get_tip_block_number())
-        self.fibers = []
-        self.new_fibers = []
-        self.fiber1 = Fiber.init_by_port(
-            self.fiber_version,
-            self.account1_private_key,
-            "fiber/node1",
-            str(self.fiber1_rpc_port),
-            str(self.fiber1_p2p_port),
-        )
-        self.fiber2 = Fiber.init_by_port(
-            self.fiber_version,
-            self.account2_private_key,
-            "fiber/node2",
-            str(self.fiber2_rpc_port),
-            str(self.fiber2_p2p_port),
-        )
-        if self.cluster_clock is not None:
-            self.cluster_clock.apply_to_env(self.fiber1.extra_env)
-            self.cluster_clock.apply_to_env(self.fiber2.extra_env)
-        self.fibers.append(self.fiber1)
-        self.fibers.append(self.fiber2)
-        #
-        self.udtContract = UdtContract(XUDT_TX_HASH, 0)
-        #
-        deploy_hash, deploy_index = self.udtContract.get_deploy_hash_and_index()
+        started_fibers = []
+        try:
+            self.beginNum = hex(self.node.getClient().get_tip_block_number())
+            self.fibers = []
+            self.new_fibers = []
+            self.fiber1 = Fiber.init_by_port(
+                self.fiber_version,
+                self.account1_private_key,
+                "fiber/node1",
+                str(self.fiber1_rpc_port),
+                str(self.fiber1_p2p_port),
+            )
+            self.fiber2 = Fiber.init_by_port(
+                self.fiber_version,
+                self.account2_private_key,
+                "fiber/node2",
+                str(self.fiber2_rpc_port),
+                str(self.fiber2_p2p_port),
+            )
+            if self.cluster_clock is not None:
+                self.cluster_clock.apply_to_env(self.fiber1.extra_env)
+                self.cluster_clock.apply_to_env(self.fiber2.extra_env)
+            self.fibers.append(self.fiber1)
+            self.fibers.append(self.fiber2)
+            #
+            self.udtContract = UdtContract(XUDT_TX_HASH, 0)
+            #
+            deploy_hash, deploy_index = self.udtContract.get_deploy_hash_and_index()
 
-        if self.debug:
-            return
-            # # issue
-        self.node.getClient().clear_tx_pool()
-        for i in range(5):
-            self.Miner.miner_with_version(self.node, "0x0")
-        tx_hash = issue_udt_tx(
-            self.udtContract,
-            self.node.rpcUrl,
-            self.fiber1.account_private,
-            self.fiber1.account_private,
-            1000 * 100000000,
-        )
-        self.Miner.miner_until_tx_committed(self.node, tx_hash)
-        self.node.start_miner()
-        # deploy fiber
-        # start 2 fiber with xudt
-        update_config = {
-            "ckb_rpc_url": self.node.rpcUrl,
-            "ckb_udt_whitelist": True,
-            "xudt_script_code_hash": self.Contract.get_ckb_contract_codehash(
-                deploy_hash, deploy_index, True, self.node.rpcUrl
-            ),
-            "xudt_cell_deps_tx_hash": deploy_hash,
-            "xudt_cell_deps_index": deploy_index,
-        }
-        update_config.update(self.start_fiber_config)
+            if self.debug:
+                return
+                # # issue
+            self.node.getClient().clear_tx_pool()
+            for i in range(5):
+                self.Miner.miner_with_version(self.node, "0x0")
+            tx_hash = issue_udt_tx(
+                self.udtContract,
+                self.node.rpcUrl,
+                self.fiber1.account_private,
+                self.fiber1.account_private,
+                1000 * 100000000,
+            )
+            self.Miner.miner_until_tx_committed(self.node, tx_hash)
+            self.node.start_miner()
+            # deploy fiber
+            # start 2 fiber with xudt
+            update_config = {
+                "ckb_rpc_url": self.node.rpcUrl,
+                "ckb_udt_whitelist": True,
+                "xudt_script_code_hash": self.Contract.get_ckb_contract_codehash(
+                    deploy_hash, deploy_index, True, self.node.rpcUrl
+                ),
+                "xudt_cell_deps_tx_hash": deploy_hash,
+                "xudt_cell_deps_index": deploy_index,
+            }
+            update_config.update(self.start_fiber_config)
 
-        fiber1_config = dict(update_config)
-        fiber1_extra = getattr(self, "shared_fiber1_extra_config", None)
-        if fiber1_extra:
-            fiber1_config.update(fiber1_extra)
-        self.fiber1.prepare(update_config=fiber1_config)
-        self.fiber1.start(fnn_log_level=self.fnn_log_level)
+            fiber1_config = dict(update_config)
+            fiber1_extra = getattr(self, "shared_fiber1_extra_config", None)
+            if fiber1_extra:
+                fiber1_config.update(fiber1_extra)
+            self.fiber1.prepare(update_config=fiber1_config)
+            started_fibers.append(self.fiber1)
+            self.fiber1.start(fnn_log_level=self.fnn_log_level)
 
-        fiber2_config = dict(update_config)
-        fiber2_extra = getattr(self, "shared_fiber2_extra_config", None)
-        if fiber2_extra:
-            fiber2_config.update(fiber2_extra)
-        self.fiber2.prepare(update_config=fiber2_config)
-        self.fiber2.start(fnn_log_level=self.fnn_log_level)
-        before_balance1 = self.Ckb_cli.wallet_get_capacity(
-            self.account1["address"]["testnet"], api_url=self.node.getClient().url
-        )
-        self.logger.debug(f"before_balance1:{before_balance1}")
-        self.fiber1.connect_peer(self.fiber2)
-        time.sleep(1)
-        self.logger.debug("SharedFiberTest setup_class completed")
+            fiber2_config = dict(update_config)
+            fiber2_extra = getattr(self, "shared_fiber2_extra_config", None)
+            if fiber2_extra:
+                fiber2_config.update(fiber2_extra)
+            self.fiber2.prepare(update_config=fiber2_config)
+            started_fibers.append(self.fiber2)
+            self.fiber2.start(fnn_log_level=self.fnn_log_level)
+            before_balance1 = self.Ckb_cli.wallet_get_capacity(
+                self.account1["address"]["testnet"], api_url=self.node.getClient().url
+            )
+            self.logger.debug(f"before_balance1:{before_balance1}")
+            self.fiber1.connect_peer(self.fiber2)
+            time.sleep(1)
+            self.logger.debug("SharedFiberTest setup_class completed")
+        except Exception:
+            if not self.debug and not self.first_debug:
+                self._cleanup_fibers(
+                    started_fibers,
+                    clean_dirs=getattr(self, "fibers", ()),
+                    suppress_errors=True,
+                )
+                self._cleanup_ckb_class_resources(suppress_errors=True)
+            raise
 
     def setup_method(self, method):
         """
@@ -141,9 +154,8 @@ class SharedFiberTest(FiberTest):
             return
         if self.first_debug:
             return
-        # 清理所有 fiber
-        for fiber in self.fibers:
-            fiber.stop()
-            fiber.clean()
-        # 清理 ckb 节点
-        super(SharedFiberTest, self).teardown_class()
+        # 清理所有 fiber，确保即使某个 fiber 清理失败也不泄漏 CKB 节点
+        try:
+            self._cleanup_fibers(self.fibers, graceful=True)
+        finally:
+            super(SharedFiberTest, self).teardown_class()

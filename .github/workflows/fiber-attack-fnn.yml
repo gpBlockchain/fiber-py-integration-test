@@ -32,7 +32,7 @@ on:
       stock_fiber_ref:
         description: Branch or tag used to build the unmodified FNN
         required: true
-        default: v0.11.0-rc3
+        default: develop
         type: string
       attack_fiber_repository:
         description: Repository containing the debug attack RPCs
@@ -54,7 +54,7 @@ concurrency:
 
 env:
   STOCK_FIBER_REPOSITORY: ${{ inputs.stock_fiber_repository || 'https://github.com/nervosnetwork/fiber.git' }}
-  STOCK_FIBER_REF: ${{ inputs.stock_fiber_ref || 'v0.11.0-rc3' }}
+  STOCK_FIBER_REF: ${{ inputs.stock_fiber_ref || 'develop' }}
   ATTACK_FIBER_REPOSITORY: ${{ inputs.attack_fiber_repository || 'https://github.com/gpBlockchain/fiber.git' }}
   ATTACK_FIBER_REF: ${{ inputs.attack_fiber_ref || 'p2p-tap-v0.11.0-merged' }}
 

@@ -88,10 +88,12 @@ def udt_amount(output, data, udt):
     return int.from_bytes(raw, "little")
 
 
-# 评审行核心边界：恰好两倍承诺费上限的费率。
+# 评审行核心边界：恰好两倍承诺费上限的费率（Legacy v0.9.1 无 MAX_COMMITMENT_FEE_RATE 上限）。
 EXACT_BUDGET_RATE = 50_000_000
 # 评审行声称“少 1 Shannon”会被拒绝的费率。
 REVIEW_ONE_SHANNON_RATE = 50_000_001
+# nervosnetwork/fiber#1832 为 V1 新增 MAX_COMMITMENT_FEE_RATE = DEFAULT_COMMITMENT_FEE_RATE * 100。
+V1_MAX_COMMITMENT_FEE_RATE = 100_000
 
 
 class TestFullHashLayoutFee(FullHashChannelSupport):
@@ -260,7 +262,7 @@ class TestFullHashLayoutFee(FullHashChannelSupport):
             record["result"] = "rejected"
             record["error"] = text
             assert (
-                "commitment fee" in text or "reserved fee" in text
+                "commitment fee" in text.lower() or "reserved fee" in text.lower()
             ), f"{version}: 费率 {rate} 被拒绝，但错误文本不像费用校验: {text}; 记录={record}"
             parsed = self.parse_reserved_fee(text)
             if parsed is not None:
@@ -539,44 +541,83 @@ class TestFullHashLayoutFee(FullHashChannelSupport):
 
     # TEST-MAP: H32V2-19
     # TEST-EVIDENCE-BEGIN: H32V2-19
-    # Evidence | partial | 只在 CKB/短锁/普通开通下探测费率边界：50_000_000 与 50_000_001 都被真实
-    # 提交，u64::MAX 费率触发真实拒绝并从错误文本解析 reserved fee；H32V2-19 的短锁 CKB 版本化预留
-    # 与 1 笔已承诺 TLC 的 CKB witness 宽度改由
+    # Evidence | partial | 只在 CKB/短锁/普通开通下探测费率边界：V1 受 nervosnetwork/fiber#1832
+    # MAX_COMMITMENT_FEE_RATE=100_000 上限约束，验证 100_000 接受、100_001 与 50_000_000 被上限拒绝；
+    # Legacy (v0.9.1) 提交 50_000_000 与 50_000_001；两版均用 u64::MAX 费率触发 reserved fee 校验并从
+    # 错误文本解析 reserved fee；H32V2-19 的短锁 CKB 版本化预留与 1 笔已承诺 TLC 的 CKB witness 宽度改由
     # test_full_hash_channels.py::test_ckb_reserve_and_tlc_witness_by_version 证明（本文件
     # 不再重复该场景）。UDT 承诺费不按 CKB reserved_fee 口径断言（其资产结算见
     # test_xudt_witness_width_and_settlement_are_versioned）；外部注资与接收
     # 开通路径、长 shutdown lock 未覆盖。
     # TEST-EVIDENCE-END: H32V2-19
     def test_commitment_fee_boundary_is_version_aware(self):
-        """核对 50_000_000 / 50_000_001 两个费率，并用越界费率取回真实 reserved fee。"""
+        """核对 V1/Legacy 费率上限与边界，并用越界费率取回真实 reserved fee。"""
         results = {}
         for version in ("v1", "legacy"):
             with self.subTest(version=version):
                 self.select_peers(*self.peers_for(version), version)
                 reserved_fee = self.reserved_fee(version)
                 tx_size = self.commitment_tx_size(version)
-                # 先证明这两个费率的两倍承诺费都落在按版本算出的预算内。
-                for rate in (EXACT_BUDGET_RATE, REVIEW_ONE_SHANNON_RATE):
-                    assert self.commitment_fee(rate, version) * 2 <= reserved_fee, (
-                        f"{version}: 费率 {rate} 的两倍承诺费 "
-                        f"{self.commitment_fee(rate, version) * 2} 不应超过按版本计算的 "
-                        f"reserved_fee {reserved_fee} (tx_size={tx_size})"
+                if version == "v1":
+                    # V1 受 MAX_COMMITMENT_FEE_RATE=100_000 限制，但 u64::MAX 仍先命中 reserved_fee 校验。
+                    assert (
+                        self.commitment_fee(V1_MAX_COMMITMENT_FEE_RATE, version) * 2
+                        <= reserved_fee
                     )
-                exact = self.probe_boundary(version, EXACT_BUDGET_RATE)
-                assert (
-                    exact["result"] == "accepted"
-                ), f"{version}: 预算内费率 {EXACT_BUDGET_RATE} 应被接受: {exact}"
-                one_shannon = self.probe_boundary(version, REVIEW_ONE_SHANNON_RATE)
-                # 真正越界的费率必须被拒绝：这才是费用校验的可观察行为。
-                overflow = self.probe_boundary(version, 2**64 - 1)
-                assert (
-                    overflow["result"] == "rejected"
-                ), f"{version}: 超出预留的费率 u64::MAX 必须被拒绝: {overflow}"
-                results[version] = {
-                    "exact_budget": exact,
-                    "review_one_shannon": one_shannon,
-                    "overflow": overflow,
-                }
+                    max_allowed = self.probe_boundary(
+                        version, V1_MAX_COMMITMENT_FEE_RATE
+                    )
+                    assert (
+                        max_allowed["result"] == "accepted"
+                    ), f"{version}: 上限费率 {V1_MAX_COMMITMENT_FEE_RATE} 应被接受: {max_allowed}"
+                    above_max = self.probe_boundary(
+                        version, V1_MAX_COMMITMENT_FEE_RATE + 1
+                    )
+                    assert (
+                        above_max["result"] == "rejected"
+                        and f"greater than the maximum {V1_MAX_COMMITMENT_FEE_RATE}"
+                        in above_max["error"]
+                    ), f"{version}: 超过上限费率应被拒绝: {above_max}"
+                    exact = self.probe_boundary(version, EXACT_BUDGET_RATE)
+                    assert (
+                        exact["result"] == "rejected"
+                        and f"greater than the maximum {V1_MAX_COMMITMENT_FEE_RATE}"
+                        in exact["error"]
+                    ), f"{version}: {EXACT_BUDGET_RATE} 超过 MAX_COMMITMENT_FEE_RATE 应被拒绝: {exact}"
+                    overflow = self.probe_boundary(version, 2**64 - 1)
+                    assert (
+                        overflow["result"] == "rejected"
+                        and overflow.get("reserved_fee_from_error") == reserved_fee
+                    ), f"{version}: 超出预留的费率 u64::MAX 必须命中 reserved fee 拒绝: {overflow}"
+                    results[version] = {
+                        "max_allowed": max_allowed,
+                        "above_max": above_max,
+                        "exact_budget": exact,
+                        "overflow": overflow,
+                    }
+                else:
+                    # 先证明这两个费率的两倍承诺费都落在按版本算出的预算内。
+                    for rate in (EXACT_BUDGET_RATE, REVIEW_ONE_SHANNON_RATE):
+                        assert self.commitment_fee(rate, version) * 2 <= reserved_fee, (
+                            f"{version}: 费率 {rate} 的两倍承诺费 "
+                            f"{self.commitment_fee(rate, version) * 2} 不应超过按版本计算的 "
+                            f"reserved_fee {reserved_fee} (tx_size={tx_size})"
+                        )
+                    exact = self.probe_boundary(version, EXACT_BUDGET_RATE)
+                    assert (
+                        exact["result"] == "accepted"
+                    ), f"{version}: 预算内费率 {EXACT_BUDGET_RATE} 应被接受: {exact}"
+                    one_shannon = self.probe_boundary(version, REVIEW_ONE_SHANNON_RATE)
+                    # 真正越界的费率必须被拒绝：这才是费用校验的可观察行为。
+                    overflow = self.probe_boundary(version, 2**64 - 1)
+                    assert (
+                        overflow["result"] == "rejected"
+                    ), f"{version}: 超出预留的费率 u64::MAX 必须被拒绝: {overflow}"
+                    results[version] = {
+                        "exact_budget": exact,
+                        "review_one_shannon": one_shannon,
+                        "overflow": overflow,
+                    }
         print("费用边界观测:", results)
 
     # TEST-MAP: H32V2-19

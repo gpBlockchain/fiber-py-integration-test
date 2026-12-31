@@ -1,6 +1,7 @@
 import time
 import subprocess
 import os
+import tempfile
 from enum import Enum
 from framework.util import (
     create_config_file,
@@ -48,6 +49,23 @@ class CkbNodeConfigPath(Enum):
         return self.ckb_bin_path.split("/")[-1]
 
 
+def _install_executable_atomically(src, dst_dir):
+    """Copy an executable via a temp file + os.replace to avoid ETXTBSY on Linux."""
+    dst = os.path.join(dst_dir, os.path.basename(src))
+    fd, tmp_path = tempfile.mkstemp(dir=dst_dir, prefix=f".{os.path.basename(src)}.")
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return dst
+
+
 class CkbNode:
     @classmethod
     def init_dev_by_port(
@@ -80,6 +98,8 @@ class CkbNode:
         self.ckb_specs_config_path = f"{self.ckb_dir}/dev.toml"
         self.ckb_pid = -1
         self.ckb_miner_pid = -1
+        self._process = None
+        self._miner_process = None
         self.virtual_clock = None
         self.rpcUrl = "http://{url}".format(
             url=self.ckb_config.get("ckb_rpc_listen_address", "127.0.0.1:8114")
@@ -164,12 +184,24 @@ class CkbNode:
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
+        self._process = process
         self.ckb_pid = process.pid
 
     def stop(self):
         self.stop_miner()
-        # run_command("kill {pid}".format(pid=self.ckb_pid))
-        # self.ckb_pid = -1
+        process = self._process
+        self._process = None
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            self.ckb_pid = -1
+            return
+        # Fallback for debug-attached or externally started ckb processes.
         port = self.rpcUrl.split(":")[-1]
         run_command(
             f"kill $(lsof -i:{port} | grep LISTEN | awk '{{print $2}}')",
@@ -213,7 +245,7 @@ class CkbNode:
                 "{ckb_dir}/dev.toml".format(ckb_dir=self.ckb_dir),
             )
 
-        shutil.copy(
+        _install_executable_atomically(
             "{root_path}/{ckb_bin_path}/ckb".format(
                 root_path=get_project_root(),
                 ckb_bin_path=self.ckb_config_path.ckb_bin_path,
@@ -221,7 +253,7 @@ class CkbNode:
             self.ckb_dir,
         )
 
-        shutil.copy(
+        _install_executable_atomically(
             "{root_path}/{ckb_bin_path}/ckb-cli".format(
                 root_path=get_project_root(),
                 ckb_bin_path=self.ckb_config_path.ckb_bin_path,
@@ -251,6 +283,7 @@ class CkbNode:
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
+        self._miner_process = miner
         self.ckb_miner_pid = miner.pid
         # replace check height upper
         time.sleep(3)
@@ -261,6 +294,18 @@ class CkbNode:
         return self.virtual_clock.merge_env()
 
     def stop_miner(self):
+        miner = self._miner_process
+        self._miner_process = None
+        if miner is not None:
+            if miner.poll() is None:
+                miner.terminate()
+                try:
+                    miner.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    miner.kill()
+                    miner.wait(timeout=5)
+            self.ckb_miner_pid = -1
+            return
         if self.ckb_miner_pid == -1:
             return
         try:

@@ -88,32 +88,45 @@ class P2pFiberTest(FiberTest):
             if self.auto_open_channel:
                 self.open_ready_channel()
             return
-        # P2P cases use the stock victim plus the debug attacker.  The second
-        # stock node created by FiberTest is not part of this topology; release
-        # it before starting the attacker so focused fault-injection runs stay
-        # within the local process budget.
-        spare_fiber = self.fiber2
-        spare_fiber.force_stop()
-        spare_fiber.clean()
-        self.fibers.remove(spare_fiber)
-        if not self.attacker_auto_accept:
-            self.start_fiber_config = {
-                **getattr(self, "start_fiber_config", {}),
-                "fiber_open_channel_auto_accept_min_ckb_funding_amount": hex(10**18),
-            }
-        # Only pass env when a suite configures one, so the default call shape
-        # (and the debug harness assertions on it) stay unchanged.
-        attacker_kwargs = {"fiber_version": self.attacker_fiber_version}
-        if self.attacker_env is not None:
-            attacker_kwargs["env"] = self.attacker_env
-        self.attacker = self.start_new_fiber(
-            self.generate_account(10000), **attacker_kwargs
-        )
-        self.peer = P2pPeer(self.attacker)
-        self.channel_id = None
-        self.temporary_channel_id = None
-        if self.auto_open_channel:
-            self.open_ready_channel()
+        try:
+            # P2P cases use the stock victim plus the debug attacker.  The second
+            # stock node created by FiberTest is not part of this topology; release
+            # it before starting the attacker so focused fault-injection runs stay
+            # within the local process budget.
+            spare_fiber = self.fiber2
+            spare_fiber.force_stop()
+            spare_fiber.clean()
+            self.fibers.remove(spare_fiber)
+            if not self.attacker_auto_accept:
+                self.start_fiber_config = {
+                    **getattr(self, "start_fiber_config", {}),
+                    "fiber_open_channel_auto_accept_min_ckb_funding_amount": hex(
+                        10**18
+                    ),
+                }
+            # Only pass env when a suite configures one, so the default call shape
+            # (and the debug harness assertions on it) stay unchanged.
+            attacker_kwargs = {"fiber_version": self.attacker_fiber_version}
+            if self.attacker_env is not None:
+                attacker_kwargs["env"] = self.attacker_env
+            self.attacker = self.start_new_fiber(
+                self.generate_account(10000), **attacker_kwargs
+            )
+            self.peer = P2pPeer(self.attacker)
+            self.channel_id = None
+            self.temporary_channel_id = None
+            if self.auto_open_channel:
+                self.open_ready_channel()
+        except Exception:
+            if not self.debug and not self.first_debug:
+                self._cleanup_fibers(self.fibers, suppress_errors=True)
+                try:
+                    self.node.stop_miner()
+                except Exception as err:
+                    self.logger.error(
+                        "P2pFiberTest setup_method stop_miner failed: %s", err
+                    )
+            raise
 
     def teardown_method(self, method):
         super().teardown_method(method)
@@ -299,16 +312,29 @@ class P2pRouterTest(P2pFiberTest):
             self.ch_bob = self._existing_channel(self.router, self.bob)
             self.channel_id = self.ch_alice
             return
-        self.bob = self.start_new_fiber(
-            self.generate_account(10000),
-            fiber_version=FiberConfigPath.CURRENT_DEV,
-        )
-        self.ch_alice = self.open_channel(self.alice, self.router, 200 * 100000000, 0)
-        self.bob.connect_peer(self.router)
-        self.ch_bob = self.open_channel(self.router, self.bob, 200 * 100000000, 0)
-        self.channel_id = self.ch_alice
-        self.wait_graph_channels_sync(self.alice, 2, timeout=90)
-        self.wait_graph_channels_sync(self.bob, 2, timeout=90)
+        try:
+            self.bob = self.start_new_fiber(
+                self.generate_account(10000),
+                fiber_version=FiberConfigPath.CURRENT_DEV,
+            )
+            self.ch_alice = self.open_channel(
+                self.alice, self.router, 200 * 100000000, 0
+            )
+            self.bob.connect_peer(self.router)
+            self.ch_bob = self.open_channel(self.router, self.bob, 200 * 100000000, 0)
+            self.channel_id = self.ch_alice
+            self.wait_graph_channels_sync(self.alice, 2, timeout=90)
+            self.wait_graph_channels_sync(self.bob, 2, timeout=90)
+        except Exception:
+            if not self.debug and not self.first_debug:
+                self._cleanup_fibers(self.fibers, suppress_errors=True)
+                try:
+                    self.node.stop_miner()
+                except Exception as err:
+                    self.logger.error(
+                        "P2pRouterTest setup_method stop_miner failed: %s", err
+                    )
+            raise
 
     def intercept_alice(self, **kwargs):
         return self.peer.intercept(self.ch_alice, **kwargs)

@@ -235,6 +235,8 @@ class TestPaymentHash(FiberTest):
             != bc_before_receiver["latest_commitment_transaction_hash"]
         ), "B-C commitment hash on receiver did not advance after unknown-hash payment"
 
+        # nervosnetwork/fiber#1893 之后，已本地应用移除的失败 TLC 不再出现在 list_channels.pending_tlcs；
+        # 兼容旧节点残留 RemoveAckConfirmed 的情况，均不允许存在任何活跃 TLC。
         bc_relay_tlcs = [
             tlc
             for tlc in bc_after_relay["pending_tlcs"]
@@ -245,30 +247,27 @@ class TestPaymentHash(FiberTest):
             for tlc in bc_after_receiver["pending_tlcs"]
             if tlc["payment_hash"] == unknown_hash
         ]
-        assert len(bc_relay_tlcs) == 1, bc_after_relay["pending_tlcs"]
-        assert bc_relay_tlcs[0]["status"] == {
-            "Outbound": "RemoveAckConfirmed"
-        }, bc_relay_tlcs[0]
-        assert int(bc_relay_tlcs[0]["amount"], 16) == unknown_amount
-        assert len(bc_receiver_tlcs) == 1, bc_after_receiver["pending_tlcs"]
-        assert bc_receiver_tlcs[0]["status"] == {
-            "Inbound": "RemoveAckConfirmed"
-        }, bc_receiver_tlcs[0]
-        assert int(bc_receiver_tlcs[0]["amount"], 16) == unknown_amount
-        # 确认失败时间早于 B-C 末跳 TLC 到期时间，而非挂起到期才失败。
-        assert int(failed_payment["last_updated_at"], 16) < int(
-            bc_receiver_tlcs[0]["expiry"], 16
-        ), (failed_payment, bc_receiver_tlcs[0])
+        assert len(bc_relay_tlcs) <= 1, bc_after_relay["pending_tlcs"]
+        for tlc in bc_relay_tlcs:
+            assert tlc["status"] == {"Outbound": "RemoveAckConfirmed"}, tlc
+            assert int(tlc["amount"], 16) == unknown_amount
+        assert len(bc_receiver_tlcs) <= 1, bc_after_receiver["pending_tlcs"]
+        for tlc in bc_receiver_tlcs:
+            assert tlc["status"] == {"Inbound": "RemoveAckConfirmed"}, tlc
+            assert int(tlc["amount"], 16) == unknown_amount
+            # 确认失败时间早于 B-C 末跳 TLC 到期时间，而非挂起到期才失败。
+            assert int(failed_payment["last_updated_at"], 16) < int(
+                tlc["expiry"], 16
+            ), (failed_payment, tlc)
 
         ab_relay_tlcs = [
             tlc
             for tlc in ab_after_relay["pending_tlcs"]
             if tlc["payment_hash"] == unknown_hash
         ]
-        assert len(ab_relay_tlcs) == 1, ab_after_relay["pending_tlcs"]
-        assert ab_relay_tlcs[0]["status"] == {
-            "Inbound": "RemoveAckConfirmed"
-        }, ab_relay_tlcs[0]
+        assert len(ab_relay_tlcs) <= 1, ab_after_relay["pending_tlcs"]
+        for tlc in ab_relay_tlcs:
+            assert tlc["status"] == {"Inbound": "RemoveAckConfirmed"}, tlc
 
         hash_needle = unknown_hash.lower()
         bc_id_needle = bc_channel_id.lower()
